@@ -102,6 +102,8 @@ BRIDGE_LISTEN_HOSTS=<你的 Tailscale 或局域网地址> npm run launchd:instal
 BRIDGE_LISTEN_HOSTS=<地址> BRIDGE_ALLOWED_HOSTS=mac.tailnet.ts.net,Mac.local npm run launchd:install
 ```
 
+安装脚本会用服务启动时的同一条规则检查 `BRIDGE_ALLOWED_HOSTS`：某一项带端口、是空项（多打了逗号）、含空格或通配符时，脚本在写任何东西之前就报错退出，并指出是哪一项。
+
 ## 配置项
 
 - `HOSTS`：逗号分隔的监听地址，默认 `127.0.0.1`。

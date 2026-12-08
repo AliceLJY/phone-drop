@@ -74,6 +74,39 @@ function isLoopbackHost(host) {
   return net.isIP(normalized) === 4 && normalized.split(".")[0] === "127";
 }
 
+// What is wrong with one normalised ALLOWED_HOSTS entry, or "" when it is
+// fine. The single source of the rule: validateConfig uses it at startup and
+// scripts/install-launchd.sh uses it (through allowedHostsProblem) before it
+// writes the LaunchAgent.
+function allowedHostProblem(host) {
+  // "mac.local:8765" would otherwise load fine and never match, because the
+  // Host check compares host names with the port already stripped. A colon
+  // followed by digits is only legal as part of a bare IPv6 address.
+  if (/:\d+$/.test(host) && net.isIP(host) !== 6) {
+    return `ALLOWED_HOSTS entry "${host}" has a port; list host names only (e.g. mac.local), the port is ignored when matching`;
+  }
+  if (!/^[a-z0-9.:-]+$/.test(host) || (host.includes(":") && net.isIP(host) !== 6)) {
+    return "ALLOWED_HOSTS must be a comma-separated list of host names or IP addresses, without ports";
+  }
+  return "";
+}
+
+// Checks a raw comma-separated ALLOWED_HOSTS value the way the installer
+// needs it: every entry must pass allowedHostProblem, and an empty entry
+// ("a,,b", a trailing comma, only spaces) is reported instead of being
+// dropped as loadConfig does, because in an install command it is a typo.
+// Returns "" or one line naming the offending entry.
+function allowedHostsProblem(raw) {
+  const entries = String(raw).split(",");
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index].trim();
+    if (!entry) return `entry ${index + 1} of ${entries.length} is empty; remove the stray comma or space`;
+    const problem = allowedHostProblem(normalizeHostname(entry));
+    if (problem) return `entry ${index + 1} ("${entry}") is not accepted: ${problem}`;
+  }
+  return "";
+}
+
 function validateConfig(config) {
   if (!Array.isArray(config.hosts) || config.hosts.length === 0) {
     throw new Error("HOSTS must contain at least one listen address");
@@ -103,15 +136,9 @@ function validateConfig(config) {
   if (!Array.isArray(allowedHosts)) {
     throw new Error("ALLOWED_HOSTS must be a comma-separated list of host names or IP addresses, without ports");
   }
-  // "mac.local:8765" would otherwise load fine and never match, because the
-  // Host check compares host names with the port already stripped. A colon
-  // followed by digits is only legal as part of a bare IPv6 address.
-  const withPort = allowedHosts.find((host) => /:\d+$/.test(host) && net.isIP(host) !== 6);
-  if (withPort) {
-    throw new Error(`ALLOWED_HOSTS entry "${withPort}" has a port; list host names only (e.g. mac.local), the port is ignored when matching`);
-  }
-  if (allowedHosts.some((host) => !/^[a-z0-9.:-]+$/.test(host) || (host.includes(":") && net.isIP(host) !== 6))) {
-    throw new Error("ALLOWED_HOSTS must be a comma-separated list of host names or IP addresses, without ports");
+  for (const host of allowedHosts) {
+    const problem = allowedHostProblem(host);
+    if (problem) throw new Error(problem);
   }
   if (config.hosts.some((host) => !isLoopbackHost(host)) && config.token.length < 32) {
     throw new Error("A BRIDGE_TOKEN of at least 32 characters is required for every non-loopback listen address");
@@ -977,6 +1004,7 @@ if (require.main === module) {
 
 module.exports = {
   APP_VERSION,
+  allowedHostsProblem,
   checkToken,
   clientKey,
   closeServer,

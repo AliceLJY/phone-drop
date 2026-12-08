@@ -102,6 +102,8 @@ If you open the page by a name rather than an IP address (a `.local` name, a Tai
 BRIDGE_LISTEN_HOSTS=<address> BRIDGE_ALLOWED_HOSTS=mac.tailnet.ts.net,Mac.local npm run launchd:install
 ```
 
+The installer checks `BRIDGE_ALLOWED_HOSTS` with the same rule the service applies at startup and stops before writing anything if an entry has a port, is empty (a stray comma), or contains spaces or a wildcard; the message names the entry.
+
 ## Configuration
 
 - `HOSTS`: comma-separated listen addresses; defaults to `127.0.0.1`.
