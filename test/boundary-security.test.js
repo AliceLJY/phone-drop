@@ -10,7 +10,6 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
@@ -483,36 +482,19 @@ test("ALLOWED_HOSTS is parsed, normalised and validated", () => {
   }
 });
 
-// Pin: checkToken returns before calling timingSafeEqual when the lengths
-// differ, so response time depends on whether the guessed length is right.
-// Prerequisite: network reach to the port (same LAN or tailnet); requests are
-// rate limited to 60 a minute, and only the token's length leaks.
-function timingSafeEqualCalls(provided) {
-  let calls = 0;
-  const original = crypto.timingSafeEqual;
-  crypto.timingSafeEqual = (a, b) => {
-    calls += 1;
-    return original(a, b);
-  };
-  try {
-    const ok = checkToken({ headers: { authorization: `Bearer ${provided}` } }, TEST_TOKEN);
-    return { ok, calls };
-  } finally {
-    crypto.timingSafeEqual = original;
+// Fixed (was pinned in #1): checkToken returned before its constant-time
+// compare when the lengths differed, so response time depended on whether
+// the guessed length was right. Both sides are now hashed to the same
+// length before comparing. The test asserts behaviour, not the mechanism.
+test("wrong tokens of any length are refused without throwing", () => {
+  const check = (provided) => checkToken({ headers: { authorization: `Bearer ${provided}` } }, TEST_TOKEN);
+  const sameLength = "y".repeat(TEST_TOKEN.length);
+  for (const provided of ["x", "y".repeat(TEST_TOKEN.length - 1), sameLength, TEST_TOKEN.slice(0, -1) + "X",
+    TEST_TOKEN + "0", "z".repeat(4096), "长".repeat(TEST_TOKEN.length)]) {
+    assert.doesNotThrow(() => check(provided), provided.slice(0, 20));
+    assert.equal(check(provided), false, provided.slice(0, 20));
   }
-}
-
-test("token comparison does constant-time work whatever the provided length", { todo: "pinned bug: early return on length mismatch" }, () => {
-  const { ok, calls } = timingSafeEqualCalls("x");
-  assert.equal(ok, false);
-  assert.equal(calls, 1, "a constant-time compare should run even when lengths differ");
-});
-
-test("current behaviour (pinned bug): length mismatch returns before the constant-time compare", () => {
-  const shorter = timingSafeEqualCalls("x");
-  assert.deepEqual(shorter, { ok: false, calls: 0 });
-  const sameLength = timingSafeEqualCalls("y".repeat(TEST_TOKEN.length));
-  assert.deepEqual(sameLength, { ok: false, calls: 1 });
+  assert.equal(check(TEST_TOKEN), true);
 });
 
 // Fixed (was pinned in #1): an unauthenticated request that declared a large

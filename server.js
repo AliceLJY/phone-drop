@@ -268,9 +268,10 @@ function checkToken(req, expectedToken) {
   const match = header.match(/^Bearer[ \t]+(.+)$/i);
   if (!match) return false;
 
-  const provided = Buffer.from(match[1].trim(), "utf8");
-  const expected = Buffer.from(expectedToken, "utf8");
-  return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+  // Hash both sides to the same length first, so the comparison does the
+  // same work whatever length the caller guessed and never returns early.
+  const digest = (value) => crypto.createHash("sha256").update(value, "utf8").digest();
+  return crypto.timingSafeEqual(digest(match[1].trim()), digest(expectedToken));
 }
 
 function readBody(req, limit) {
