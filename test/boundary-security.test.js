@@ -1154,31 +1154,25 @@ test("the app shell sends its hardening headers", async () => {
   });
 });
 
-// Pin: a request-target that WHATWG URL cannot parse ("//", "//host:bad/...",
-// "http://[::1") makes `new URL` throw inside the handler, which answers
-// 500 server_error. The process survives (the catch works), but a client
-// error is reported as a server error and logged as "handler error".
-// Prerequisite: network reach to the port. No token; harmless beyond noise.
-async function malformedTargetProbe() {
-  return withServer({}, async ({ port, logger }) => {
-    const statuses = [];
-    for (const target of ["//", "//x:bad/api/items", "http://[::1"]) {
+// Fixed (was pinned in #1): a request-target that WHATWG URL cannot parse
+// ("//", "//host:bad/...", "http://[::1") made `new URL` throw inside the
+// handler, which answered 500 server_error and logged a "handler error".
+test("unparseable request targets get 400 and are not logged as server errors", async () => {
+  await withServer({}, async ({ port, logger }) => {
+    for (const target of ["//", "//x:bad/api/items", "http://[::1", `//x:bad/api/items?token=${TEST_TOKEN}`]) {
       const out = await rawRequest(port, `GET ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`);
-      statuses.push(statusOf(out));
+      assert.equal(statusOf(out), 400, target);
+      assert.match(out, /"error":"bad_request"/);
+      assert.doesNotMatch(out, /server_error|at |Error:/);
     }
     const health = await request(port, { pathname: "/api/health" });
-    return { statuses, health: health.status, errors: logger.lines.filter((line) => line.includes("handler error")).length };
+    assert.equal(health.status, 200);
+    assert.equal(logger.lines.filter((line) => line.includes("handler error")).length, 0);
+    const notes = logger.lines.filter((line) => line.includes("unparseable request target"));
+    assert.equal(notes.length, 4);
+    for (const line of logger.lines) {
+      assert.equal(line.includes(TEST_TOKEN), false, line);
+      assert.equal(line.includes("\n    at "), false, "no stack trace in the log");
+    }
   });
-}
-
-test("unparseable request targets get 400", { todo: "pinned bug: answered with 500" }, async () => {
-  const { statuses } = await malformedTargetProbe();
-  assert.deepEqual(statuses, [400, 400, 400]);
-});
-
-test("current behaviour (pinned bug): unparseable request targets get 500, server survives", async () => {
-  const { statuses, health, errors } = await malformedTargetProbe();
-  assert.deepEqual(statuses, [500, 500, 500]);
-  assert.equal(health, 200);
-  assert.equal(errors, 3);
 });

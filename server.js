@@ -811,7 +811,16 @@ function createBridge(config, logger = console) {
 
   const handler = async (req, res) => {
     try {
-      const url = new URL(req.url, "http://localhost");
+      let url;
+      try {
+        url = new URL(req.url, "http://localhost");
+      } catch {
+        // A request-target WHATWG URL cannot parse ("//", "http://[::1") is a
+        // client error. Log one line without the target (it may carry a
+        // ?token=) and without a stack trace.
+        logger.log(`${new Date().toISOString()} ${req.method} unparseable request target ${clientKey(req, config.trustProxy)}`);
+        return json(res, 400, { error: "bad_request" }, { connection: "close" });
+      }
       logger.log(`${new Date().toISOString()} ${req.method} ${url.pathname} ${clientKey(req, config.trustProxy)}`);
 
       if (!isAllowedHost(req, config)) return forbidden(res, "host_not_allowed");
