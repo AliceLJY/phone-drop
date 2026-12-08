@@ -81,6 +81,9 @@ function request(port, { method = "GET", pathname = "/", headers = {}, body } = 
       }));
     });
     req.on("error", reject);
+    // A deadline so a server that never answers fails the test instead of
+    // keeping the test process alive.
+    req.setTimeout(5_000, () => req.destroy(new Error(`${method} ${pathname} got no response within 5000 ms`)));
     if (body !== undefined) req.write(body);
     req.end();
   });
@@ -704,6 +707,7 @@ test("uploads and text over the limit get 413 and write nothing", async () => {
         res.on("end", () => resolve(res.statusCode));
       });
       req.on("error", (err) => (err.code === "ECONNRESET" || err.code === "EPIPE" ? resolve("reset") : reject(err)));
+      req.setTimeout(5_000, () => req.destroy(new Error("no answer to the oversized chunked upload")));
       for (let i = 0; i < body.length; i += 8192) req.write(body.subarray(i, i + 8192));
       req.end();
     });
