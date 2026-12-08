@@ -96,6 +96,12 @@ BRIDGE_LISTEN_HOSTS=<你的 Tailscale 或局域网地址> npm run launchd:instal
 
 `BRIDGE_LISTEN_HOSTS` 必填；没填时安装脚本会提示后退出，避免服务不小心监听所有网卡。确实要监听所有网卡就显式传 `0.0.0.0`。非交互安装时，可由本机 secret store 通过进程环境传入 `BRIDGE_TOKEN`；还可用 `BRIDGE_INBOX`、`BRIDGE_NODE_BIN` 覆盖收件箱或 Node 可执行文件，路径类覆盖值必须是绝对路径。仓库内的 plist 是可移植模板，安装脚本会按当前机器填入用户目录、仓库、可执行文件和日志路径。脚本不会打印 Token，也不会把它放进进程参数。
 
+如果你不是用 IP 地址、而是用名字打开网页（`.local` 名、Tailscale MagicDNS 名，或经 `tailscale serve`），安装时还要带上这个名字，安装脚本会把它作为 `ALLOWED_HOSTS` 写进 LaunchAgent；不带的话这些请求会被 `403 host_not_allowed` 拒绝。用 `BRIDGE_LISTEN_HOSTS` 里那个 IP 打开网页的不用管。
+
+```sh
+BRIDGE_LISTEN_HOSTS=<地址> BRIDGE_ALLOWED_HOSTS=mac.tailnet.ts.net,Mac.local npm run launchd:install
+```
+
 ## 配置项
 
 - `HOSTS`：逗号分隔的监听地址，默认 `127.0.0.1`。

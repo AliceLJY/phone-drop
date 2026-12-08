@@ -96,6 +96,12 @@ BRIDGE_LISTEN_HOSTS=<your Tailscale or LAN address> npm run launchd:install
 
 `BRIDGE_LISTEN_HOSTS` is required; the installer stops with a hint if it is missing, so the service never listens on every interface by accident. Pass `0.0.0.0` explicitly if that is what you want. For non-interactive use, pass `BRIDGE_TOKEN` from a local secret store in the process environment. Optionally set `BRIDGE_INBOX` or `BRIDGE_NODE_BIN` to override the inbox or the Node executable; path overrides must be absolute. The tracked plist is a portable template; the installer renders all home, repository, executable, and log paths for the current machine. It never prints the token or places it in a process argument.
 
+If you open the page by a name rather than an IP address (a `.local` name, a Tailscale MagicDNS name, or through `tailscale serve`), also pass that name at install time so the installer writes it into the LaunchAgent as `ALLOWED_HOSTS`; without it those requests get `403 host_not_allowed`. If you open the page by the IP address in `BRIDGE_LISTEN_HOSTS`, you don't need this.
+
+```sh
+BRIDGE_LISTEN_HOSTS=<address> BRIDGE_ALLOWED_HOSTS=mac.tailnet.ts.net,Mac.local npm run launchd:install
+```
+
 ## Configuration
 
 - `HOSTS`: comma-separated listen addresses; defaults to `127.0.0.1`.
