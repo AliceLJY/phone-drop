@@ -913,12 +913,38 @@ test("many files in one request are all stored under distinct names", async () =
     assert.equal(saved.length, 300);
     assert.equal(new Set(saved.map((item) => item.name)).size, 300);
     assert.equal(dataFiles(inbox).length, 300);
-    // Empty parts are skipped rather than stored as zero-byte files.
-    const withEmpty = await upload(port, [
+  });
+});
+
+// Empty files mixed with normal ones used to vanish silently: the response said
+// 200 with one fewer item and nothing named the missing file. They are now
+// listed in failed with code empty_file, and nothing zero-byte is written.
+test("an empty file sent with normal files is reported in failed as empty_file", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const res = await upload(port, [
       { name: "file", filename: "empty.txt", data: "" },
       { name: "file", filename: "full.txt", data: "x" },
+      { name: "file", filename: "also-empty.bin", data: "" },
     ]);
-    assert.equal(JSON.parse(withEmpty.body).saved.length, 1);
+    assert.equal(res.status, 207);
+    const body = JSON.parse(res.body);
+    assert.equal(body.error, "partial_failure");
+    assert.deepEqual(body.saved.map((item) => item.name.replace(/^.*_/, "")), ["full.txt"]);
+    assert.deepEqual(body.failed, [
+      { name: "empty.txt", error: "empty_file", code: "empty_file" },
+      { name: "also-empty.bin", error: "empty_file", code: "empty_file" },
+    ]);
+    assert.deepEqual(dataFiles(inbox), body.saved.map((item) => item.name));
+    assert.equal(fs.readdirSync(path.join(inbox, ".meta")).length, 1);
+
+    // Only empty files: still 400 no_files, nothing written.
+    const onlyEmpty = await upload(port, [
+      { name: "file", filename: "a.txt", data: "" },
+      { name: "file", filename: "b.txt", data: "" },
+    ]);
+    assert.equal(onlyEmpty.status, 400);
+    assert.deepEqual(JSON.parse(onlyEmpty.body), { error: "no_files" });
+    assert.equal(dataFiles(inbox).length, 1);
   });
 });
 

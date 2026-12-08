@@ -730,15 +730,19 @@ async function handlePost(req, res, pathname, config, logger = console) {
       const parsed = parseMultipart(req, body);
       const kind = safeName(parsed.fields.kind || "upload");
 
-      // 任意文件类型都收（File Drop 不该只接受图片/音视频）；空 part 直接忽略。
+      // 任意文件类型都收（File Drop 不该只接受图片/音视频）。
       // 逐个写入；某个文件写失败时只清掉它自己写了一半的部分，已存好的不删，
-      // 响应如实列出哪些存了、哪些没存上及原因。
-      const files = parsed.files.filter((file) => file.data.length);
-      if (!files.length) return json(res, 400, { error: "no_files" });
+      // 响应如实列出哪些存了、哪些没存上及原因。空文件不存，也不再悄悄丢掉：
+      // 和正常文件混传时列进 failed（empty_file）；全是空文件仍回 400 no_files。
+      if (!parsed.files.some((file) => file.data.length)) return json(res, 400, { error: "no_files" });
       const saved = [];
       const failed = [];
 
-      for (const file of files) {
+      for (const file of parsed.files) {
+        if (!file.data.length) {
+          failed.push({ name: file.filename, error: "empty_file", code: "empty_file" });
+          continue;
+        }
         const id = `${nowStamp()}_${kind}_${crypto.randomBytes(4).toString("hex")}`;
         const name = `${id}_${file.filename}`;
         const code = storeItem(path.join(config.inbox, name), path.join(metaDir, `${name}.json`), file.data, {
