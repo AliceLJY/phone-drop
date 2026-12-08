@@ -48,9 +48,19 @@ function shutDown(server) {
     .catch(() => {});
 }
 
+// Every inbox path handed out here is removed once this file's tests are done,
+// so a run leaves nothing behind in the system temp directory.
+const createdInboxes = new Set();
+
 function uniqueInbox(label) {
-  return path.join(os.tmpdir(), `phone-drop-${label}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const inbox = path.join(os.tmpdir(), `phone-drop-${label}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  createdInboxes.add(inbox);
+  return inbox;
 }
+
+test.after(() => {
+  for (const inbox of createdInboxes) fs.rmSync(inbox, { recursive: true, force: true });
+});
 
 function testConfig(overrides = {}) {
   return {
