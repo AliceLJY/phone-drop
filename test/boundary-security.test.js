@@ -10,6 +10,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
@@ -498,6 +499,31 @@ test("wrong tokens of any length are refused without throwing", () => {
     assert.equal(check(provided), false, provided.slice(0, 20));
   }
   assert.equal(check(TEST_TOKEN), true);
+});
+
+// Guards the mechanism itself: the behaviour test above also passes with the
+// old early return, so this one checks that a constant-time compare runs
+// exactly once whatever length was guessed.
+function timingSafeEqualCalls(provided) {
+  let calls = 0;
+  const original = crypto.timingSafeEqual;
+  crypto.timingSafeEqual = (a, b) => {
+    calls += 1;
+    return original(a, b);
+  };
+  try {
+    const ok = checkToken({ headers: { authorization: `Bearer ${provided}` } }, TEST_TOKEN);
+    return { ok, calls };
+  } finally {
+    crypto.timingSafeEqual = original;
+  }
+}
+
+test("token comparison does constant-time work whatever the provided length", () => {
+  assert.deepEqual(timingSafeEqualCalls("x"), { ok: false, calls: 1 }, "shorter token");
+  assert.deepEqual(timingSafeEqualCalls(TEST_TOKEN + "0"), { ok: false, calls: 1 }, "longer token");
+  assert.deepEqual(timingSafeEqualCalls("y".repeat(TEST_TOKEN.length)), { ok: false, calls: 1 }, "same length");
+  assert.deepEqual(timingSafeEqualCalls(TEST_TOKEN), { ok: true, calls: 1 }, "right token");
 });
 
 // Fixed (was pinned in #1): an unauthenticated request that declared a large
