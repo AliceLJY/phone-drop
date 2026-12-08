@@ -527,6 +527,47 @@ test("behind a proxy that rewrites Host, writes from an ALLOWED_HOSTS origin pas
   });
 });
 
+// Without a token the Origin check is the only thing between a web page and
+// the inbox, so a name in ALLOWED_HOSTS must not let in every page served
+// under that name: another local web server on mac.local:3000 is a different
+// origin. With a token such a page still fails authentication, and the
+// proxy's outside port cannot be known, so the port is not compared there.
+test("without a token, an ALLOWED_HOSTS origin must also be this service's own scheme and port", async () => {
+  const write = (port, host, origin) => request(port, {
+    method: "POST",
+    pathname: "/api/text",
+    headers: { host, "content-type": "text/plain", origin },
+    body: "no token",
+  });
+  await withServer({ token: "", allowedHosts: ["mac.local"] }, async ({ port, inbox }) => {
+    const rewritten = `127.0.0.1:${port}`;
+    const direct = `mac.local:${port}`;
+    for (const [host, origin] of [
+      [rewritten, "http://mac.local:3000"],
+      [rewritten, "http://mac.local"],
+      [rewritten, "https://mac.local"],
+      [rewritten, `https://mac.local:${port}`],
+      [direct, "http://mac.local:3000"],
+    ]) {
+      const res = await write(port, host, origin);
+      assert.equal(res.status, 403, `${host} <- ${origin}`);
+      assert.equal(JSON.parse(res.body).error, "origin_not_allowed");
+    }
+    assert.equal(dataFiles(inbox).length, 0);
+    for (const [host, origin] of [
+      [direct, `http://mac.local:${port}`],
+      [rewritten, `http://mac.local:${port}`],
+      [rewritten, `http://MAC.local:${port}`],
+      // A proxy that keeps Host still matches on Host, as before.
+      ["mac.local", "https://mac.local"],
+    ]) {
+      const res = await write(port, host, origin);
+      assert.equal(res.status, 200, `${host} <- ${origin}`);
+    }
+    assert.equal(dataFiles(inbox).length, 4);
+  });
+});
+
 test("ALLOWED_HOSTS is parsed, normalised and validated", () => {
   assert.deepEqual(loadConfig({ ALLOWED_HOSTS: " Mac.local , mac.tail1234.ts.net.,,[fd7a::1] " }).allowedHosts,
     ["mac.local", "mac.tail1234.ts.net", "fd7a::1"]);

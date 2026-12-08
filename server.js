@@ -216,6 +216,13 @@ const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 // service's own address leaves the browser's Origin on the outside name).
 // Requests without an Origin header (curl, scripts) are not browser
 // cross-site requests.
+//
+// A name in ALLOWED_HOSTS covers every web server reachable under that name,
+// on any port. With a token that is harmless: a page from another port has no
+// token and stops at 401, and the outside port of a proxy cannot be known
+// here, so it is not compared. Without a token this check is all there is,
+// so the origin must then be this service itself: plain http on the port the
+// request arrived on.
 function isAllowedOrigin(req, config = {}) {
   if (!WRITE_METHODS.has(req.method)) return true;
   const origin = req.headers.origin;
@@ -224,7 +231,11 @@ function isAllowedOrigin(req, config = {}) {
     const originUrl = new URL(origin);
     if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") return false;
     if (originUrl.origin !== origin.toLowerCase().replace(/\/$/, "")) return false;
-    if ((config.allowedHosts || []).includes(normalizeHostname(originUrl.hostname))) return true;
+    if ((config.allowedHosts || []).includes(normalizeHostname(originUrl.hostname))) {
+      if (config.token) return true;
+      const originPort = Number(originUrl.port || (originUrl.protocol === "https:" ? 443 : 80));
+      if (originUrl.protocol === "http:" && originPort === req.socket.localPort) return true;
+    }
     const own = new URL(`${originUrl.protocol}//${req.headers.host}`);
     return originUrl.host === own.host;
   } catch {
