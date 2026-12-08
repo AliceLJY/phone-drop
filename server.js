@@ -705,7 +705,13 @@ function storeResult(res, saved, failed) {
   return json(res, 500, { ok: false, error: "server_error", saved, failed });
 }
 
-async function handlePost(req, res, pathname, config) {
+// Logs a failed write by stored file name and error code only; the inbox
+// path stays out of the log.
+function logWriteFailure(logger, name, code) {
+  logger.log(`${new Date().toISOString()} write failed: ${name} ${code}`);
+}
+
+async function handlePost(req, res, pathname, config, logger = console) {
   const metaDir = path.join(config.inbox, ".meta");
   try {
     if (pathname === "/api/upload") {
@@ -746,7 +752,10 @@ async function handlePost(req, res, pathname, config) {
           remote: clientKey(req, config.trustProxy),
           userAgent: req.headers["user-agent"] || "",
         });
-        if (code) failed.push({ name: file.filename, error: "write_failed", code });
+        if (code) {
+          logWriteFailure(logger, name, code);
+          failed.push({ name: file.filename, error: "write_failed", code });
+        }
         else saved.push({ name, mime: file.mime, size: file.data.length });
       }
 
@@ -799,7 +808,10 @@ async function handlePost(req, res, pathname, config) {
         remote: clientKey(req, config.trustProxy),
         userAgent: req.headers["user-agent"] || "",
       });
-      if (code) return storeResult(res, [], [{ name: "text", error: "write_failed", code }]);
+      if (code) {
+        logWriteFailure(logger, name, code);
+        return storeResult(res, [], [{ name: "text", error: "write_failed", code }]);
+      }
       return storeResult(res, [{ name, mime: "text/plain", size }], []);
     }
 
@@ -838,7 +850,13 @@ function createBridge(config, logger = console) {
       }
       logger.log(`${new Date().toISOString()} ${req.method} ${url.pathname} ${clientKey(req, config.trustProxy)}`);
 
-      if (!isAllowedHost(req, config)) return forbidden(res, "host_not_allowed");
+      if (!isAllowedHost(req, config)) {
+        // hostnameFromHeader only returns [a-z0-9.:-], so a hostile Host
+        // header cannot inject anything into this line.
+        const refused = hostnameFromHeader(req.headers.host) || "(missing or malformed Host)";
+        logger.log(`${new Date().toISOString()} refused host ${refused}: to allow it, add it to ALLOWED_HOSTS`);
+        return forbidden(res, "host_not_allowed");
+      }
       if (!isAllowedOrigin(req, config)) return forbidden(res, "origin_not_allowed");
 
       if (req.method === "GET" && url.pathname === "/") return html(res, page(config.maxBody));
@@ -854,7 +872,7 @@ function createBridge(config, logger = console) {
       if (req.method === "GET" && url.pathname === "/api/items") {
         return json(res, 200, { ok: true, inbox: config.inbox, items: latestItems(config.inbox) });
       }
-      if (req.method === "POST") return handlePost(req, res, url.pathname, config);
+      if (req.method === "POST") return handlePost(req, res, url.pathname, config, logger);
       notFound(res);
     } catch (err) {
       // 任何 GET 处理异常都不该掀翻常驻进程（KeepAlive 会重启，但崩溃-重启循环本身是隐患）

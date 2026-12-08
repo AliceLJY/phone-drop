@@ -392,6 +392,29 @@ for (const [label, overrides] of [["no-token mode", { token: "" }], ["token mode
   });
 }
 
+test("a refused Host is logged on the Mac with the name and how to allow it", async () => {
+  await withServer({ token: "" }, async ({ port, logger }) => {
+    const refusedLines = () => logger.lines.filter((line) => line.includes("refused host"));
+    await rawRequest(port, `GET /api/health HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n`);
+    assert.equal(refusedLines().length, 0, "an allowed Host logs nothing extra");
+
+    const out = await rawRequest(port, `GET /api/health HTTP/1.1\r\nHost: Mac.local:${port}\r\nConnection: close\r\n\r\n`);
+    assert.equal(statusOf(out), 403);
+    assert.equal(refusedLines().length, 1);
+    assert.match(refusedLines()[0], /refused host mac\.local: to allow it, add it to ALLOWED_HOSTS$/);
+
+    // A Host that is not a plain name is logged as a placeholder, not echoed.
+    await rawRequest(port, `GET / HTTP/1.1\r\nHost: evil"<script>:${port}\r\nConnection: close\r\n\r\n`);
+    await rawRequest(port, "GET /api/items HTTP/1.0\r\n\r\n");
+    const lines = refusedLines();
+    assert.equal(lines.length, 3);
+    for (const line of lines.slice(1)) {
+      assert.match(line, /refused host \(missing or malformed Host\): to allow it, add it to ALLOWED_HOSTS$/);
+      assert.equal(line.includes("<script>"), false);
+    }
+  });
+});
+
 test("only loopback spellings, listen addresses and ALLOWED_HOSTS pass the Host check", async () => {
   await withServer({ token: "" }, async ({ port }) => {
     const allowed = ["127.0.0.1", "127.0.0.2", "localhost", "LOCALHOST", "localhost.", "[::1]"];
@@ -1094,6 +1117,35 @@ test("text endpoint reports a failed write the same way and leaves no orphan .tx
     assert.equal(body.ok, true);
     assert.deepEqual(body.failed, []);
     assert.equal(body.saved.length, 1);
+  });
+});
+
+test("failed writes log the stored file name and error code, never the inbox path", async () => {
+  await withServer({}, async ({ port, inbox, logger }) => {
+    const res = await withFailingDataWrite(2, () => upload(port, [
+      { name: "file", filename: "one.txt", data: "1111" },
+      { name: "file", filename: "two.txt", data: "2222" },
+    ]));
+    assert.equal(res.status, 207);
+    const failures = logger.lines.filter((line) => line.includes("write failed"));
+    assert.equal(failures.length, 1, logger.lines.join("\n"));
+    assert.match(failures[0], /write failed: [0-9TZ-]+_upload_[0-9a-f]{8}_two\.txt ENOSPC$/);
+    assert.equal(failures[0].includes(inbox), false);
+    assert.equal(failures[0].includes(path.sep + "two.txt"), false);
+  });
+  await withServer({}, async ({ port, inbox, logger }) => {
+    fs.rmSync(path.join(inbox, ".meta"), { recursive: true, force: true });
+    const res = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain" },
+      body: "hello",
+    });
+    assert.equal(res.status, 500);
+    const failures = logger.lines.filter((line) => line.includes("write failed"));
+    assert.equal(failures.length, 1, logger.lines.join("\n"));
+    assert.match(failures[0], /write failed: [0-9TZ-]+_text_[0-9a-f]{8}\.txt ENOENT$/);
+    assert.equal(failures[0].includes(inbox), false);
   });
 });
 
