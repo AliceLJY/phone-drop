@@ -754,7 +754,15 @@ async function handlePost(req, res, pathname, config) {
       let text = "";
       const ct = (req.headers["content-type"] || "").toLowerCase();
       if (ct.includes("application/json")) {
-        try { text = String(JSON.parse(body.toString("utf8")).text || ""); } catch { text = ""; }
+        let parsed;
+        try { parsed = JSON.parse(body.toString("utf8")); } catch { parsed = undefined; }
+        const value = parsed !== null && typeof parsed === "object" ? parsed.text : undefined;
+        // Objects, arrays, numbers and booleans used to be stringified and
+        // stored ("[object Object]"); only a string is text.
+        if (value !== undefined && value !== null && typeof value !== "string") {
+          return json(res, 400, { error: "text_must_be_string" });
+        }
+        text = value || "";
       } else if (ct.includes("application/x-www-form-urlencoded")) {
         text = new URLSearchParams(body.toString("utf8")).get("text") || "";
       } else {

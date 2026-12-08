@@ -868,7 +868,6 @@ test("text endpoint: empty, whitespace, invalid JSON, form and oversized inputs"
       ["application/json", "{}"],
       ["application/json", "{\"text\":\"   \"}"],
       ["application/json", "{\"text\":null}"],
-      ["application/json", "{\"text\":0}"],
       ["application/json", "null"],
       ["application/x-www-form-urlencoded", "other=1"],
       ["application/x-www-form-urlencoded", "text="],
@@ -915,40 +914,32 @@ test("text up to the 5 MB cap is accepted and stored whole", async () => {
   });
 });
 
-// Pin: /api/text stringifies whatever JSON value sits under "text", so an
-// object is stored as the literal "[object Object]" and an array is joined
-// with commas, instead of being refused.
-// Prerequisite: a valid token (the owner's own client or script sending
-// malformed JSON). Data-quality bug, not a security hole.
-async function nonStringTextProbe() {
-  return withServer({}, async ({ port, inbox }) => {
-    const results = [];
-    for (const value of [{ a: 1 }, ["a", "b"], true]) {
+// Fixed (was pinned in #1): /api/text stringified whatever JSON value sat
+// under "text", so an object was stored as the literal "[object Object]"
+// and an array was joined with commas, instead of being refused.
+test("non-string JSON text is refused and nothing is stored", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    for (const value of [{ a: 1 }, ["a", "b"], true, false, 0, 42]) {
       const res = await request(port, {
         method: "POST",
         pathname: "/api/text",
         headers: { ...auth(), "content-type": "application/json" },
         body: JSON.stringify({ text: value }),
       });
-      const name = res.status === 200 ? JSON.parse(res.body).saved[0].name : null;
-      results.push({ status: res.status, stored: name ? fs.readFileSync(path.join(inbox, name), "utf8") : null });
+      assert.equal(res.status, 400, JSON.stringify(value));
+      assert.deepEqual(JSON.parse(res.body), { error: "text_must_be_string" });
     }
-    return results;
+    assert.deepEqual(dataFiles(inbox), []);
+    // A string still works, and a missing or null text stays "empty_text".
+    const ok = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ text: "plain string" }),
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(fs.readFileSync(path.join(inbox, JSON.parse(ok.body).saved[0].name), "utf8"), "plain string");
   });
-}
-
-test("non-string JSON text is refused", { todo: "pinned bug: objects stored as [object Object]" }, async () => {
-  const results = await nonStringTextProbe();
-  for (const result of results) assert.equal(result.status, 400, JSON.stringify(result));
-});
-
-test("current behaviour (pinned bug): non-string JSON text is stringified and stored", async () => {
-  const results = await nonStringTextProbe();
-  assert.deepEqual(results, [
-    { status: 200, stored: "[object Object]" },
-    { status: 200, stored: "a,b" },
-    { status: 200, stored: "true" },
-  ]);
 });
 
 // Fixed (was pinned in #1): files were written one by one; if a later write
