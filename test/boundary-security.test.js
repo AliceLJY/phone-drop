@@ -1,0 +1,1006 @@
+"use strict";
+
+// Boundary and security tests: authentication on every endpoint, filename and
+// path handling, body size and malformed input, and what responses expose.
+//
+// Suspected bugs are pinned in pairs: a `todo` test asserts the expected
+// behaviour (it fails today and does not fail the run), and a normal test
+// asserts the specific wrong behaviour seen today, so a fix turns that one red
+// and both can be updated together.
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+const net = require("node:net");
+const os = require("node:os");
+const path = require("node:path");
+
+const { checkToken, createBridge, loadConfig, parseMultipart, safeName, validateConfig } = require("../server");
+
+const TEST_TOKEN = "test-only-bridge-token-0123456789";
+
+function quietLogger() {
+  const lines = [];
+  return { lines, log(message) { lines.push(String(message)); }, error(message) { lines.push(String(message)); } };
+}
+
+// Each test gets its own temp root; the inbox sits one level below it so that
+// anything escaping the inbox would still land inside the temp root and be
+// cleaned up, and the test can see it.
+function makeRoot() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "phone-drop-boundary-"));
+  return { root, inbox: path.join(root, "inbox") };
+}
+
+function config(inbox, overrides = {}) {
+  return {
+    ...loadConfig({
+      HOSTS: "127.0.0.1",
+      PORT: "0",
+      INBOX: inbox,
+      MAX_BODY: "1048576",
+      BRIDGE_TOKEN: TEST_TOKEN,
+      TRUST_PROXY: "false",
+    }),
+    // Most tests send more than the production 60/min; the limiter has its
+    // own test with a small rateMax.
+    rateMax: 10_000,
+    ...overrides,
+  };
+}
+
+async function withServer(overrides, fn) {
+  const { root, inbox } = makeRoot();
+  const logger = quietLogger();
+  const cfg = config(inbox, overrides);
+  const bridge = createBridge(cfg, logger);
+  const server = bridge.makeServer();
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    return await fn({ server, port: server.address().port, inbox, root, logger, config: cfg });
+  } finally {
+    if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function request(port, { method = "GET", pathname = "/", headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, method, path: pathname, headers, agent: false }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks).toString("utf8"),
+      }));
+    });
+    req.on("error", reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+// Raw socket request for request-targets and headers that http.request would
+// normalise or refuse to send.
+function rawRequest(port, data, { waitMs = 400 } = {}) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1", () => socket.write(data));
+    let out = "";
+    socket.on("data", (chunk) => { out += chunk; });
+    socket.on("error", reject);
+    socket.on("close", () => resolve(out));
+    setTimeout(() => socket.destroy(), waitMs);
+  });
+}
+
+function statusOf(raw) {
+  const match = raw.match(/^HTTP\/1\.1 (\d{3})/);
+  return match ? Number(match[1]) : null;
+}
+
+function auth(token = TEST_TOKEN) {
+  return { authorization: `Bearer ${token}` };
+}
+
+// Builds a multipart body. Each part: { name, filename?, type?, data }.
+// filename is written as raw bytes (latin1 of the UTF-8 encoding), the way
+// browsers send it.
+function multipart(parts, boundary = "phone-drop-test-boundary") {
+  const chunks = [];
+  for (const part of parts) {
+    let disposition = `Content-Disposition: form-data; name="${part.name}"`;
+    if (part.filename !== undefined) {
+      disposition += `; filename="${Buffer.from(part.filename, "utf8").toString("latin1")}"`;
+    }
+    chunks.push(Buffer.from(`--${boundary}\r\n${disposition}\r\n`, "latin1"));
+    if (part.type) chunks.push(Buffer.from(`Content-Type: ${part.type}\r\n`, "latin1"));
+    chunks.push(Buffer.from("\r\n", "latin1"));
+    chunks.push(Buffer.isBuffer(part.data) ? part.data : Buffer.from(String(part.data), "utf8"));
+    chunks.push(Buffer.from("\r\n", "latin1"));
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, "latin1"));
+  return { body: Buffer.concat(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+function upload(port, parts, headers = auth()) {
+  const { body, contentType } = multipart(parts);
+  return request(port, {
+    method: "POST",
+    pathname: "/api/upload",
+    headers: { ...headers, "content-type": contentType, "content-length": String(body.length) },
+    body,
+  });
+}
+
+function dataFiles(inbox) {
+  return fs.readdirSync(inbox).filter((name) => name !== ".meta");
+}
+
+// Every file anywhere under root, as paths relative to root.
+function allFiles(root) {
+  const out = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else out.push(path.relative(root, full));
+    }
+  };
+  walk(root);
+  return out;
+}
+
+function assertInsideInbox(inbox, name) {
+  const real = fs.realpathSync(path.join(inbox, name));
+  const realInbox = fs.realpathSync(inbox);
+  assert.equal(path.dirname(real), realInbox, `${name} must land directly in the inbox`);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Authentication
+// ---------------------------------------------------------------------------
+
+const PROTECTED = [
+  { method: "GET", pathname: "/api/items" },
+  { method: "POST", pathname: "/api/upload", contentType: "multipart/form-data; boundary=x", body: "--x--\r\n" },
+  { method: "POST", pathname: "/api/text", contentType: "text/plain", body: "hello" },
+  { method: "GET", pathname: "/api/does-not-exist" },
+  { method: "PUT", pathname: "/api/upload" },
+  { method: "DELETE", pathname: "/api/items" },
+];
+
+function protectedRequest(port, endpoint, headers) {
+  const extra = endpoint.contentType ? { "content-type": endpoint.contentType } : {};
+  return request(port, {
+    method: endpoint.method,
+    pathname: endpoint.pathname,
+    headers: { ...extra, ...headers },
+    body: endpoint.body,
+  });
+}
+
+test("every /api endpoint except health rejects missing and malformed credentials", async () => {
+  const flipped = TEST_TOKEN.slice(0, -1) + (TEST_TOKEN.endsWith("9") ? "8" : "9");
+  const badHeaders = [
+    ["no header", {}],
+    ["empty bearer", { authorization: "Bearer " }],
+    ["bearer only", { authorization: "Bearer" }],
+    ["last char flipped", auth(flipped)],
+    ["first char flipped", auth("T" + TEST_TOKEN.slice(1))],
+    ["one char short", auth(TEST_TOKEN.slice(0, -1))],
+    ["one char extra", auth(TEST_TOKEN + "0")],
+    ["prefix of token", auth(TEST_TOKEN.slice(0, 8))],
+    ["upper-cased token", auth(TEST_TOKEN.toUpperCase())],
+    ["quoted token", { authorization: `Bearer "${TEST_TOKEN}"` }],
+    ["no space after scheme", { authorization: `Bearer${TEST_TOKEN}` }],
+    ["basic scheme", { authorization: `Basic ${Buffer.from(`u:${TEST_TOKEN}`).toString("base64")}` }],
+    ["token scheme", { authorization: `Token ${TEST_TOKEN}` }],
+    ["legacy header", { "x-bridge-token": TEST_TOKEN }],
+    ["cookie", { cookie: `token=${TEST_TOKEN}` }],
+    ["two tokens", { authorization: `Bearer ${TEST_TOKEN} ${TEST_TOKEN}` }],
+  ];
+
+  await withServer({}, async ({ port, inbox }) => {
+    for (const endpoint of PROTECTED) {
+      for (const [label, headers] of badHeaders) {
+        const res = await protectedRequest(port, endpoint, headers);
+        assert.equal(res.status, 401, `${endpoint.method} ${endpoint.pathname} with ${label}`);
+        assert.match(res.headers["www-authenticate"], /^Bearer /);
+        assert.deepEqual(JSON.parse(res.body), { error: "unauthorized" });
+      }
+    }
+    assert.deepEqual(dataFiles(inbox), [], "no rejected request may write to the inbox");
+  });
+});
+
+test("token in the query string is not accepted on any endpoint", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    for (const endpoint of PROTECTED) {
+      for (const param of ["token", "access_token", "authorization"]) {
+        const res = await protectedRequest(port, {
+          ...endpoint,
+          pathname: `${endpoint.pathname}?${param}=${TEST_TOKEN}`,
+        }, {});
+        assert.equal(res.status, 401, `${endpoint.method} ${endpoint.pathname}?${param}=`);
+      }
+    }
+    assert.deepEqual(dataFiles(inbox), []);
+  });
+});
+
+test("scheme is case-insensitive and whitespace around the token is tolerated", async () => {
+  const accepted = [
+    `Bearer ${TEST_TOKEN}`,
+    `bearer ${TEST_TOKEN}`,
+    `BEARER ${TEST_TOKEN}`,
+    `bEaReR ${TEST_TOKEN}`,
+    `Bearer   ${TEST_TOKEN}`,
+    `Bearer\t${TEST_TOKEN}`,
+    `Bearer ${TEST_TOKEN}   `,
+    `Bearer ${TEST_TOKEN}\t`,
+  ];
+  await withServer({}, async ({ port }) => {
+    for (const value of accepted) {
+      const res = await request(port, { pathname: "/api/items", headers: { authorization: value } });
+      assert.equal(res.status, 200, JSON.stringify(value));
+    }
+  });
+  // Leading whitespace before the scheme is stripped by Node's header parser
+  // before checkToken sees it; checkToken itself rejects it.
+  assert.equal(checkToken({ headers: { authorization: ` Bearer ${TEST_TOKEN}` } }, TEST_TOKEN), false);
+});
+
+test("a valid token reaches every protected endpoint", async () => {
+  await withServer({}, async ({ port }) => {
+    const items = await request(port, { pathname: "/api/items", headers: auth() });
+    assert.equal(items.status, 200);
+    const text = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain" },
+      body: "hello",
+    });
+    assert.equal(text.status, 200);
+    const up = await upload(port, [{ name: "file", filename: "a.txt", data: "a" }]);
+    assert.equal(up.status, 200);
+    // Valid token on an unknown /api path or an unsupported method is 404, not 401.
+    const unknown = await request(port, { pathname: "/api/does-not-exist", headers: auth() });
+    assert.equal(unknown.status, 404);
+    const put = await request(port, { method: "PUT", pathname: "/api/upload", headers: auth() });
+    assert.equal(put.status, 404);
+  });
+});
+
+test("health is public and leaks nothing but the version", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const res = await request(port, { pathname: "/api/health" });
+    assert.equal(res.status, 200);
+    assert.deepEqual(Object.keys(JSON.parse(res.body)).sort(), ["ok", "version"]);
+    assert.equal(res.body.includes(inbox), false);
+    // Only GET is public; other methods on health still need the token.
+    const post = await request(port, { method: "POST", pathname: "/api/health" });
+    assert.equal(post.status, 401);
+  });
+});
+
+test("wrong tokens are rate limited per client", async () => {
+  await withServer({ rateMax: 3 }, async ({ port }) => {
+    const statuses = [];
+    for (let i = 0; i < 5; i += 1) {
+      const res = await request(port, { pathname: "/api/items", headers: auth("wrong-token") });
+      statuses.push(res.status);
+    }
+    assert.deepEqual(statuses, [401, 401, 401, 429, 429]);
+    // Once limited, even the right token waits out the window.
+    const valid = await request(port, { pathname: "/api/items", headers: auth() });
+    assert.equal(valid.status, 429);
+  });
+});
+
+test("empty and whitespace-only token configuration", () => {
+  // Whitespace-only BRIDGE_TOKEN is trimmed to empty, which means no auth.
+  const blank = loadConfig({ HOSTS: "127.0.0.1", BRIDGE_TOKEN: "   ", INBOX: "/nonexistent" });
+  assert.equal(blank.token, "");
+  assert.doesNotThrow(() => validateConfig(blank));
+  // ...and is refused as soon as any listen address is not loopback.
+  for (const host of ["0.0.0.0", "::", "192.168.1.10", "100.64.0.1", "localhost.example"]) {
+    assert.throws(
+      () => validateConfig(loadConfig({ HOSTS: host, BRIDGE_TOKEN: "   ", INBOX: "/nonexistent" })),
+      /at least 32 characters/,
+      host,
+    );
+  }
+  // Mixed loopback + non-loopback still needs the token.
+  assert.throws(
+    () => validateConfig(loadConfig({ HOSTS: "127.0.0.1,192.168.1.10", BRIDGE_TOKEN: "", INBOX: "/nonexistent" })),
+    /at least 32 characters/,
+  );
+  // Surrounding whitespace in a real token is trimmed, not kept.
+  assert.equal(loadConfig({ BRIDGE_TOKEN: `  ${TEST_TOKEN}\n` }).token, TEST_TOKEN);
+  // checkToken with no expected token lets everything through (documented
+  // loopback-only mode).
+  assert.equal(checkToken({ headers: {} }, ""), true);
+  assert.equal(checkToken({ headers: { authorization: "Bearer anything" } }, ""), true);
+});
+
+test("with no token configured, loopback mode serves every /api endpoint without auth", async () => {
+  await withServer({ token: "" }, async ({ port, inbox }) => {
+    const items = await request(port, { pathname: "/api/items" });
+    assert.equal(items.status, 200);
+    const text = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { "content-type": "text/plain" },
+      body: "no-token mode",
+    });
+    assert.equal(text.status, 200);
+    assert.equal(dataFiles(inbox).length, 1);
+  });
+});
+
+// Pin: no-token loopback mode has no Origin or Host check, so any web page
+// open in a browser on the same Mac can write into the inbox with a plain
+// form POST (no preflight for text/plain or multipart), and a DNS-rebinding
+// page can read /api/items, which returns the absolute inbox path (and so the
+// macOS user name).
+// Prerequisite: the owner runs the README-documented loopback mode with no
+// BRIDGE_TOKEN, and opens an attacker's web page in a browser on that Mac
+// while the service is running. No token or network access needed.
+async function crossOriginProbe() {
+  return withServer({ token: "" }, async ({ port, inbox }) => {
+    const write = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: {
+        "content-type": "text/plain",
+        origin: "https://attacker.example",
+        "sec-fetch-site": "cross-site",
+      },
+      body: "dropped by another site",
+    });
+    const read = await request(port, {
+      pathname: "/api/items",
+      headers: { host: `attacker.example:${port}`, origin: `http://attacker.example:${port}` },
+    });
+    return { write, read, files: dataFiles(inbox), inbox };
+  });
+}
+
+test("no-token mode refuses cross-site writes and foreign Host headers", { todo: "pinned bug: no Origin/Host check in no-token mode" }, async () => {
+  const { write, read, files } = await crossOriginProbe();
+  assert.ok(write.status >= 400, `cross-site POST should be refused, got ${write.status}`);
+  assert.deepEqual(files, []);
+  assert.ok(read.status >= 400, `foreign Host should be refused, got ${read.status}`);
+});
+
+test("current behaviour (pinned bug): no-token mode accepts a cross-site write and a foreign Host", async () => {
+  const { write, read, files, inbox } = await crossOriginProbe();
+  assert.equal(write.status, 200);
+  assert.equal(files.length, 1);
+  assert.equal(read.status, 200);
+  assert.equal(JSON.parse(read.body).inbox, inbox, "rebinding page learns the absolute inbox path");
+});
+
+// Pin: checkToken returns before calling timingSafeEqual when the lengths
+// differ, so response time depends on whether the guessed length is right.
+// Prerequisite: network reach to the port (same LAN or tailnet); requests are
+// rate limited to 60 a minute, and only the token's length leaks.
+function timingSafeEqualCalls(provided) {
+  let calls = 0;
+  const original = crypto.timingSafeEqual;
+  crypto.timingSafeEqual = (a, b) => {
+    calls += 1;
+    return original(a, b);
+  };
+  try {
+    const ok = checkToken({ headers: { authorization: `Bearer ${provided}` } }, TEST_TOKEN);
+    return { ok, calls };
+  } finally {
+    crypto.timingSafeEqual = original;
+  }
+}
+
+test("token comparison does constant-time work whatever the provided length", { todo: "pinned bug: early return on length mismatch" }, () => {
+  const { ok, calls } = timingSafeEqualCalls("x");
+  assert.equal(ok, false);
+  assert.equal(calls, 1, "a constant-time compare should run even when lengths differ");
+});
+
+test("current behaviour (pinned bug): length mismatch returns before the constant-time compare", () => {
+  const shorter = timingSafeEqualCalls("x");
+  assert.deepEqual(shorter, { ok: false, calls: 0 });
+  const sameLength = timingSafeEqualCalls("y".repeat(TEST_TOKEN.length));
+  assert.deepEqual(sameLength, { ok: false, calls: 1 });
+});
+
+// Pin: an unauthenticated request that declares a large body gets its 401 at
+// once, but the connection stays open for as long as the client keeps
+// trickling body bytes, because requestTimeout is 0 and nothing closes the
+// socket after the rejection. Many such sockets can exhaust file descriptors.
+// Prerequisite: network reach to the port (same LAN or tailnet). No token.
+function unauthHeldOpen(port, holdMs) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1", () => {
+      socket.write(
+        "POST /api/upload HTTP/1.1\r\nHost: x\r\n" +
+        "Content-Type: multipart/form-data; boundary=b\r\nContent-Length: 900000\r\n\r\nabc",
+      );
+    });
+    let response = "";
+    let closed = false;
+    socket.on("data", (chunk) => { response += chunk; });
+    socket.on("error", () => {});
+    socket.on("close", () => { closed = true; });
+    const trickle = setInterval(() => { if (!socket.destroyed) socket.write("x"); }, 200);
+    setTimeout(() => {
+      clearInterval(trickle);
+      const stillOpen = !closed;
+      socket.destroy();
+      resolve({ status: statusOf(response), stillOpen, response });
+    }, holdMs);
+    socket.on("error", reject);
+  });
+}
+
+test("a rejected unauthenticated upload does not keep its connection", { todo: "pinned bug: socket kept open after 401 with unread body" }, async () => {
+  await withServer({}, async ({ port }) => {
+    const { status, stillOpen } = await unauthHeldOpen(port, 1500);
+    assert.equal(status, 401);
+    assert.equal(stillOpen, false, "server should close the socket after rejecting");
+  });
+});
+
+test("current behaviour (pinned bug): unauthenticated client keeps the socket open after 401", async () => {
+  await withServer({}, async ({ port }) => {
+    const { status, stillOpen, response } = await unauthHeldOpen(port, 1500);
+    assert.equal(status, 401);
+    assert.doesNotMatch(response, /connection: close/i);
+    assert.equal(stillOpen, true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Filenames and paths
+// ---------------------------------------------------------------------------
+
+const HOSTILE_NAMES = [
+  "../../escape.txt",
+  "../../../../../../../../tmp/escape.txt",
+  "/etc/passwd",
+  "/absolute/path/name.txt",
+  "..\\..\\windows-escape.txt",
+  "C:\\Windows\\system.ini",
+  "a/../../b.txt",
+  "nul\u0000byte.txt",
+  "trailing-nul.txt\u0000.jpg",
+  "line\r\nbreak.txt",
+  ".",
+  "..",
+  "...",
+  "./.",
+  ".hidden",
+  ".meta",
+  "..hidden",
+  "x".repeat(400) + ".txt",
+  "长".repeat(300) + ".txt",
+  "   ",
+  "\t \t",
+  "😀😀😀",
+  "照片 2026-12-08.jpg",
+  "%2e%2e%2fencoded.txt",
+  "con.txt",
+  "a:b.txt",
+];
+
+test("hostile filenames always land directly inside the inbox", async () => {
+  await withServer({}, async ({ port, inbox, root }) => {
+    for (const filename of HOSTILE_NAMES) {
+      const res = await upload(port, [{ name: "file", filename, data: "payload" }]);
+      assert.equal(res.status, 200, JSON.stringify(filename));
+      const saved = JSON.parse(res.body).saved;
+      assert.equal(saved.length, 1, JSON.stringify(filename));
+      const name = saved[0].name;
+      assert.doesNotMatch(name, /[/\\\u0000-\u001f]/, `${JSON.stringify(filename)} -> ${name}`);
+      assert.equal(name.startsWith("."), false);
+      assert.ok(Buffer.byteLength(name) <= 240, `${name.length} bytes`);
+      assertInsideInbox(inbox, name);
+      assert.equal(fs.readFileSync(path.join(inbox, name), "utf8"), "payload");
+      // Metadata sits in .meta and keeps the (control-stripped) original name.
+      const meta = JSON.parse(fs.readFileSync(path.join(inbox, ".meta", `${name}.json`), "utf8"));
+      assert.doesNotMatch(meta.originalName, /[\u0000-\u001f]/);
+    }
+    // Nothing was written outside the inbox.
+    const outside = allFiles(root).filter((rel) => !rel.startsWith(`inbox${path.sep}`));
+    assert.deepEqual(outside, []);
+  });
+});
+
+test("the kind field cannot steer the stored name outside the inbox", async () => {
+  await withServer({}, async ({ port, inbox, root }) => {
+    for (const kind of ["../../kind-escape", "/abs/kind", "..\\..\\kind", "..", ".meta", "k".repeat(300), "😀"]) {
+      const res = await upload(port, [
+        { name: "kind", data: kind },
+        { name: "file", filename: "f.txt", data: "k" },
+      ]);
+      assert.equal(res.status, 200, kind);
+      const name = JSON.parse(res.body).saved[0].name;
+      assert.doesNotMatch(name, /[/\\]/);
+      assertInsideInbox(inbox, name);
+      assert.ok(Buffer.byteLength(`${name}.json`) <= 255, `${name.length} chars`);
+    }
+    const outside = allFiles(root).filter((rel) => !rel.startsWith(`inbox${path.sep}`));
+    assert.deepEqual(outside, []);
+  });
+});
+
+test("the longest possible stored name still fits the 255-byte filename limit", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const res = await upload(port, [
+      { name: "kind", data: "k".repeat(500) },
+      { name: "file", filename: "f".repeat(500), data: "x" },
+    ]);
+    assert.equal(res.status, 200);
+    const name = JSON.parse(res.body).saved[0].name;
+    assert.ok(Buffer.byteLength(`${name}.json`) <= 255, `${Buffer.byteLength(`${name}.json`)} bytes`);
+    assert.ok(fs.existsSync(path.join(inbox, ".meta", `${name}.json`)));
+  });
+});
+
+test("the same filename uploaded twice is kept twice, never overwritten", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const first = await upload(port, [{ name: "file", filename: "same.txt", data: "first" }]);
+    const second = await upload(port, [{ name: "file", filename: "same.txt", data: "second" }]);
+    const both = await upload(port, [
+      { name: "file", filename: "same.txt", data: "third" },
+      { name: "file", filename: "same.txt", data: "fourth" },
+    ]);
+    const names = [first, second, both].flatMap((res) => JSON.parse(res.body).saved.map((item) => item.name));
+    assert.equal(new Set(names).size, 4);
+    const contents = names.map((name) => fs.readFileSync(path.join(inbox, name), "utf8")).sort();
+    assert.deepEqual(contents, ["first", "fourth", "second", "third"]);
+  });
+});
+
+test("safeName and parseMultipart edge cases", () => {
+  assert.equal(safeName(""), "upload.bin");
+  assert.equal(safeName(undefined), "upload.bin");
+  assert.equal(safeName("."), "upload.bin");
+  assert.equal(safeName(".."), "upload.bin");
+  assert.equal(safeName("a/.."), "upload.bin");
+  assert.equal(safeName("..\\.."), "upload.bin");
+  assert.equal(safeName("/"), "upload.bin");
+  assert.equal(safeName("dir/"), "dir");
+  assert.equal(safeName("   "), "_");
+  assert.equal(safeName("😀"), "_");
+  assert.equal(safeName("a\u0000b"), "a_b");
+  assert.equal(safeName("x".repeat(1000)).length, 100);
+  for (const name of HOSTILE_NAMES) {
+    const out = safeName(name);
+    assert.match(out, /^[A-Za-z0-9._-]{1,100}$/, JSON.stringify(name));
+    assert.notEqual(out, ".");
+    assert.notEqual(out, "..");
+  }
+
+  // A part with an empty filename is treated as a plain field, not a file.
+  const { body, contentType } = multipart([{ name: "file", filename: "", data: "ignored" }]);
+  const parsed = parseMultipart({ headers: { "content-type": contentType } }, body);
+  assert.equal(parsed.files.length, 0);
+
+  // originalName strips control characters and is bounded.
+  const long = multipart([{ name: "file", filename: `a\u0001b${"z".repeat(800)}`, data: "x" }]);
+  const parsedLong = parseMultipart({ headers: { "content-type": long.contentType } }, long.body);
+  assert.equal(parsedLong.files[0].originalName.length, 500);
+  assert.equal(parsedLong.files[0].originalName.startsWith("ab"), true);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Size and format
+// ---------------------------------------------------------------------------
+
+test("uploads and text over the limit get 413 and write nothing", async () => {
+  await withServer({ maxBody: 64 * 1024 }, async ({ port, inbox }) => {
+    const big = Buffer.alloc(70 * 1024, 0x61);
+    const declared = await upload(port, [{ name: "file", filename: "big.bin", data: big }]);
+    assert.equal(declared.status, 413);
+    assert.equal(declared.headers.connection, "close");
+    assert.match(JSON.parse(declared.body).error, /^body_too_large_/);
+
+    // Chunked (no Content-Length) bodies are cut off by the streaming limit.
+    const { body, contentType } = multipart([{ name: "file", filename: "big.bin", data: big }]);
+    const chunked = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: "127.0.0.1",
+        port,
+        method: "POST",
+        path: "/api/upload",
+        headers: { ...auth(), "content-type": contentType, "transfer-encoding": "chunked" },
+        agent: false,
+      }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      });
+      req.on("error", (err) => (err.code === "ECONNRESET" || err.code === "EPIPE" ? resolve("reset") : reject(err)));
+      for (let i = 0; i < body.length; i += 8192) req.write(body.subarray(i, i + 8192));
+      req.end();
+    });
+    assert.ok(chunked === 413 || chunked === "reset", String(chunked));
+
+    // Text has its own 5 MB cap, never above maxBody.
+    const text = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain" },
+      body: "t".repeat(70 * 1024),
+    });
+    assert.equal(text.status, 413);
+    assert.deepEqual(dataFiles(inbox), []);
+  });
+});
+
+test("a body exactly at the limit is accepted", async () => {
+  await withServer({ maxBody: 4096 }, async ({ port, inbox }) => {
+    const empty = multipart([{ name: "file", filename: "edge.bin", data: "" }]);
+    const overhead = empty.body.length;
+    const res = await upload(port, [{ name: "file", filename: "edge.bin", data: Buffer.alloc(4096 - overhead, 0x62) }]);
+    assert.equal(res.status, 200);
+    assert.equal(dataFiles(inbox).length, 1);
+  });
+});
+
+test("an upload cut off mid-body leaves no file and the server keeps serving", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const { body, contentType } = multipart([
+      { name: "file", filename: "complete.txt", data: "first file is complete" },
+      { name: "file", filename: "partial.txt", data: "p".repeat(2000) },
+    ]);
+    const cut = body.subarray(0, body.length - 500);
+    await rawRequest(port, Buffer.concat([
+      Buffer.from(
+        `POST /api/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n` +
+        `Content-Type: ${contentType}\r\nContent-Length: ${body.length}\r\n\r\n`,
+        "latin1",
+      ),
+      cut,
+    ]), { waitMs: 300 });
+    // Give the server a moment to notice the closed socket.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(dataFiles(inbox), [], "nothing, not even the complete first part, is written");
+    assert.deepEqual(fs.readdirSync(path.join(inbox, ".meta")), []);
+    const health = await request(port, { pathname: "/api/health" });
+    assert.equal(health.status, 200);
+  });
+});
+
+test("Content-Length shorter than the body never yields a truncated file", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const { body, contentType } = multipart([{ name: "file", filename: "short.txt", data: "0123456789".repeat(20) }]);
+    for (const shortBy of [1, 10, 50, body.length - 20]) {
+      const out = await rawRequest(port, Buffer.concat([
+        Buffer.from(
+          `POST /api/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n` +
+          `Content-Type: ${contentType}\r\nContent-Length: ${body.length - shortBy}\r\n\r\n`,
+          "latin1",
+        ),
+        body,
+      ]));
+      assert.ok(statusOf(out) === 200 || statusOf(out) === 400, `shortBy ${shortBy}: ${out.slice(0, 40)}`);
+    }
+    for (const name of dataFiles(inbox)) {
+      assert.equal(fs.readFileSync(path.join(inbox, name), "utf8"), "0123456789".repeat(20), "a stored file must be whole");
+    }
+  });
+});
+
+test("malformed multipart input is answered without crashing", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const cases = [
+      ["no boundary", "multipart/form-data", "anything", 400],
+      ["empty boundary", "multipart/form-data; boundary=", "anything", 400],
+      ["boundary not in body", "multipart/form-data; boundary=zzz", "no delimiters here", 200],
+      ["only closing delimiter", "multipart/form-data; boundary=b", "--b--\r\n", 200],
+      ["LF-only line endings", "multipart/form-data; boundary=b",
+        "--b\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\n\nx\n--b--\n", 200],
+      ["part without headers", "multipart/form-data; boundary=b", "--b\r\n\r\nx\r\n--b--\r\n", 200],
+      ["no closing delimiter", "multipart/form-data; boundary=b",
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx", 200],
+      ["quoted boundary", "multipart/form-data; boundary=\"q q\"",
+        "--q q\r\nContent-Disposition: form-data; name=\"file\"; filename=\"q.txt\"\r\n\r\nq\r\n--q q--\r\n", 200],
+      ["not multipart at all", "application/json", "{\"a\":1}", 400],
+      ["binary junk", "multipart/form-data; boundary=b", Buffer.from([0, 255, 13, 10, 45, 45, 98, 0, 1, 2]), 200],
+    ];
+    for (const [label, contentType, body, expected] of cases) {
+      const res = await request(port, {
+        method: "POST",
+        pathname: "/api/upload",
+        headers: { ...auth(), "content-type": contentType },
+        body,
+      });
+      assert.equal(res.status, expected, label);
+      assert.notEqual(res.status, 500, label);
+    }
+    // Only the well-formed quoted-boundary case stores a file. The part with
+    // no closing delimiter is dropped as incomplete.
+    const stored = dataFiles(inbox);
+    assert.equal(stored.length, 1, stored.join(","));
+    assert.match(stored[0], /_q\.txt$/);
+  });
+});
+
+test("many files in one request are all stored under distinct names", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const parts = Array.from({ length: 300 }, (_, i) => ({ name: "file", filename: `n${i}.txt`, data: String(i) }));
+    const res = await upload(port, parts);
+    assert.equal(res.status, 200);
+    const saved = JSON.parse(res.body).saved;
+    assert.equal(saved.length, 300);
+    assert.equal(new Set(saved.map((item) => item.name)).size, 300);
+    assert.equal(dataFiles(inbox).length, 300);
+    // Empty parts are skipped rather than stored as zero-byte files.
+    const withEmpty = await upload(port, [
+      { name: "file", filename: "empty.txt", data: "" },
+      { name: "file", filename: "full.txt", data: "x" },
+    ]);
+    assert.equal(JSON.parse(withEmpty.body).saved.length, 1);
+  });
+});
+
+test("text endpoint: empty, whitespace, invalid JSON, form and oversized inputs", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const post = (contentType, body) => request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), ...(contentType ? { "content-type": contentType } : {}) },
+      body,
+    });
+    for (const [contentType, body] of [
+      ["text/plain", ""],
+      ["text/plain", "   \n\t  "],
+      ["application/json", ""],
+      ["application/json", "{not json"],
+      ["application/json", "{}"],
+      ["application/json", "{\"text\":\"   \"}"],
+      ["application/json", "{\"text\":null}"],
+      ["application/json", "{\"text\":0}"],
+      ["application/json", "null"],
+      ["application/x-www-form-urlencoded", "other=1"],
+      ["application/x-www-form-urlencoded", "text="],
+      [undefined, ""],
+    ]) {
+      const res = await post(contentType, body);
+      assert.equal(res.status, 400, `${contentType} ${JSON.stringify(body)}`);
+      assert.deepEqual(JSON.parse(res.body), { error: "empty_text" });
+    }
+    assert.deepEqual(dataFiles(inbox), []);
+
+    const form = await post("application/x-www-form-urlencoded", "text=%E4%BD%A0%E5%A5%BD+world");
+    assert.equal(form.status, 200);
+    const unicode = await post("application/json; charset=utf-8", JSON.stringify({ text: "  多行\n文字 😀  " }));
+    assert.equal(unicode.status, 200);
+    const names = [form, unicode].map((res) => JSON.parse(res.body).saved[0].name);
+    assert.equal(fs.readFileSync(path.join(inbox, names[0]), "utf8"), "你好 world");
+    assert.equal(fs.readFileSync(path.join(inbox, names[1]), "utf8"), "多行\n文字 😀");
+    for (const name of names) assertInsideInbox(inbox, name);
+  });
+});
+
+test("text up to the 5 MB cap is accepted and stored whole", async () => {
+  await withServer({ maxBody: 8 * 1024 * 1024 }, async ({ port, inbox }) => {
+    const text = "长".repeat(1024 * 1024); // 3 MB of UTF-8
+    const res = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain; charset=utf-8" },
+      body: text,
+    });
+    assert.equal(res.status, 200);
+    const saved = JSON.parse(res.body).saved[0];
+    assert.equal(saved.size, Buffer.byteLength(text));
+    assert.equal(fs.readFileSync(path.join(inbox, saved.name), "utf8"), text);
+    const over = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain" },
+      body: "t".repeat(5 * 1024 * 1024 + 1),
+    });
+    assert.equal(over.status, 413);
+    assert.match(JSON.parse(over.body).error, /5MB_limit/);
+  });
+});
+
+// Pin: /api/text stringifies whatever JSON value sits under "text", so an
+// object is stored as the literal "[object Object]" and an array is joined
+// with commas, instead of being refused.
+// Prerequisite: a valid token (the owner's own client or script sending
+// malformed JSON). Data-quality bug, not a security hole.
+async function nonStringTextProbe() {
+  return withServer({}, async ({ port, inbox }) => {
+    const results = [];
+    for (const value of [{ a: 1 }, ["a", "b"], true]) {
+      const res = await request(port, {
+        method: "POST",
+        pathname: "/api/text",
+        headers: { ...auth(), "content-type": "application/json" },
+        body: JSON.stringify({ text: value }),
+      });
+      const name = res.status === 200 ? JSON.parse(res.body).saved[0].name : null;
+      results.push({ status: res.status, stored: name ? fs.readFileSync(path.join(inbox, name), "utf8") : null });
+    }
+    return results;
+  });
+}
+
+test("non-string JSON text is refused", { todo: "pinned bug: objects stored as [object Object]" }, async () => {
+  const results = await nonStringTextProbe();
+  for (const result of results) assert.equal(result.status, 400, JSON.stringify(result));
+});
+
+test("current behaviour (pinned bug): non-string JSON text is stringified and stored", async () => {
+  const results = await nonStringTextProbe();
+  assert.deepEqual(results, [
+    { status: 200, stored: "[object Object]" },
+    { status: 200, stored: "a,b" },
+    { status: 200, stored: "true" },
+  ]);
+});
+
+// Pin: files are written one by one; if a later write fails (disk full,
+// .meta removed, permissions) the response is 500 server_error, but the data
+// files already written stay in the inbox without the client knowing, so a
+// retry duplicates them. Reproduced here by removing .meta before the upload.
+// Prerequisite: a valid token plus a write failure on the Mac (disk full,
+// inbox tidied while running). Not attacker-triggerable without the token.
+async function partialBatchProbe() {
+  return withServer({}, async ({ port, inbox }) => {
+    fs.rmSync(path.join(inbox, ".meta"), { recursive: true, force: true });
+    const res = await upload(port, [
+      { name: "file", filename: "one.txt", data: "1" },
+      { name: "file", filename: "two.txt", data: "2" },
+    ]);
+    return { status: res.status, body: JSON.parse(res.body), files: dataFiles(inbox) };
+  });
+}
+
+test("a failed upload batch leaves no files behind", { todo: "pinned bug: earlier files kept after a 500" }, async () => {
+  const { status, files } = await partialBatchProbe();
+  assert.equal(status, 500);
+  assert.deepEqual(files, [], "an error response should not leave stored files");
+});
+
+test("current behaviour (pinned bug): failed batch reports 500 but keeps the first file", async () => {
+  const { status, body, files } = await partialBatchProbe();
+  assert.equal(status, 500);
+  assert.deepEqual(body, { error: "server_error" });
+  assert.equal(files.length, 1);
+  assert.match(files[0], /_one\.txt$/);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Methods, paths, leakage and cross-origin exposure
+// ---------------------------------------------------------------------------
+
+test("unsupported methods and paths get 404 or 401, never 200 or 500", async () => {
+  await withServer({}, async ({ port }) => {
+    const cases = [
+      ["GET", "/nope", {}, 404],
+      ["GET", "/index.html", {}, 404],
+      ["GET", "/API/items", {}, 404],
+      ["GET", "/%61pi/items", {}, 404],
+      ["GET", "/api/../api/items", {}, 401],
+      ["GET", "/api/items/../../api/items", auth(), 200],
+      ["HEAD", "/", {}, 404],
+      ["POST", "/", {}, 404],
+      ["PUT", "/", {}, 404],
+      ["DELETE", "/api/items", auth(), 404],
+      ["PATCH", "/api/text", auth(), 404],
+      ["OPTIONS", "/api/upload", {}, 401],
+      ["OPTIONS", "/", {}, 404],
+      ["POST", "/upload", {}, 404],
+      ["GET", "/.meta/", {}, 404],
+      ["GET", "/api/items.json", auth(), 404],
+    ];
+    for (const [method, pathname, headers, expected] of cases) {
+      const res = await request(port, { method, pathname, headers });
+      assert.equal(res.status, expected, `${method} ${pathname}`);
+    }
+  });
+});
+
+test("responses never carry CORS headers, even for a cross-origin preflight", async () => {
+  await withServer({}, async ({ port }) => {
+    const origin = "https://attacker.example";
+    const probes = [
+      { method: "OPTIONS", pathname: "/api/upload", headers: { origin, "access-control-request-method": "POST", "access-control-request-headers": "authorization" } },
+      { method: "OPTIONS", pathname: "/api/items", headers: { origin, ...auth() } },
+      { method: "GET", pathname: "/api/items", headers: { origin, ...auth() } },
+      { method: "GET", pathname: "/api/health", headers: { origin } },
+      { method: "GET", pathname: "/", headers: { origin } },
+      { method: "POST", pathname: "/api/text", headers: { origin, ...auth(), "content-type": "text/plain" }, body: "x" },
+    ];
+    for (const probe of probes) {
+      const res = await request(port, probe);
+      const cors = Object.keys(res.headers).filter((name) => name.startsWith("access-control-"));
+      assert.deepEqual(cors, [], `${probe.method} ${probe.pathname}`);
+    }
+  });
+});
+
+test("error bodies and access logs never contain the token, inbox path or home directory", async () => {
+  await withServer({ maxBody: 1024 }, async ({ port, inbox, logger }) => {
+    const bodies = [];
+    const collect = (res) => bodies.push(res.body);
+    collect(await request(port, { pathname: `/api/items?token=${TEST_TOKEN}` }));
+    collect(await request(port, { pathname: "/api/items", headers: auth("wrong") }));
+    collect(await request(port, { pathname: `/?token=${TEST_TOKEN}` }));
+    collect(await request(port, { method: "POST", pathname: "/api/upload", headers: { ...auth(), "content-type": "text/plain" }, body: "x" }));
+    collect(await request(port, { method: "POST", pathname: "/api/upload", headers: auth(), body: "x".repeat(2000) }));
+    collect(await request(port, { method: "POST", pathname: "/api/text", headers: auth(), body: "" }));
+    collect(await request(port, { pathname: "/api/nope", headers: auth() }));
+    // A server_error caused by a filesystem failure (inbox removed).
+    fs.rmSync(inbox, { recursive: true, force: true });
+    collect(await request(port, { method: "POST", pathname: "/api/text", headers: auth(), body: "x" }));
+    const raw = await rawRequest(port, `GET // HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n`);
+    bodies.push(raw);
+
+    const secrets = [TEST_TOKEN, inbox, os.homedir()].filter((value) => value && value !== "/");
+    for (const body of bodies) {
+      for (const secret of secrets) {
+        assert.equal(body.includes(secret), false, `response leaked ${secret}: ${body.slice(0, 200)}`);
+      }
+    }
+    assert.match(bodies[7], /server_error/);
+    for (const line of logger.lines) {
+      assert.equal(line.includes(TEST_TOKEN), false, `log leaked the token: ${line}`);
+      assert.equal(line.includes(inbox), false, `log leaked the inbox path: ${line}`);
+    }
+  });
+});
+
+test("the app shell sends its hardening headers", async () => {
+  await withServer({}, async ({ port }) => {
+    const res = await request(port, { pathname: "/" });
+    assert.equal(res.headers["x-frame-options"], "DENY");
+    assert.equal(res.headers["referrer-policy"], "no-referrer");
+    assert.equal(res.headers["x-content-type-options"], "nosniff");
+    assert.match(res.headers["content-security-policy"], /connect-src 'self'/);
+    assert.match(res.headers["content-security-policy"], /form-action 'self'/);
+    const api = await request(port, { pathname: "/api/items", headers: auth() });
+    assert.equal(api.headers["cache-control"], "no-store");
+    assert.equal(api.headers["x-content-type-options"], "nosniff");
+  });
+});
+
+// Pin: a request-target that WHATWG URL cannot parse ("//", "//host:bad/...",
+// "http://[::1") makes `new URL` throw inside the handler, which answers
+// 500 server_error. The process survives (the catch works), but a client
+// error is reported as a server error and logged as "handler error".
+// Prerequisite: network reach to the port. No token; harmless beyond noise.
+async function malformedTargetProbe() {
+  return withServer({}, async ({ port, logger }) => {
+    const statuses = [];
+    for (const target of ["//", "//x:bad/api/items", "http://[::1"]) {
+      const out = await rawRequest(port, `GET ${target} HTTP/1.1\r\nHost: x\r\n\r\n`);
+      statuses.push(statusOf(out));
+    }
+    const health = await request(port, { pathname: "/api/health" });
+    return { statuses, health: health.status, errors: logger.lines.filter((line) => line.includes("handler error")).length };
+  });
+}
+
+test("unparseable request targets get 400", { todo: "pinned bug: answered with 500" }, async () => {
+  const { statuses } = await malformedTargetProbe();
+  assert.deepEqual(statuses, [400, 400, 400]);
+});
+
+test("current behaviour (pinned bug): unparseable request targets get 500, server survives", async () => {
+  const { statuses, health, errors } = await malformedTargetProbe();
+  assert.deepEqual(statuses, [500, 500, 500]);
+  assert.equal(health, 200);
+  assert.equal(errors, 3);
+});
