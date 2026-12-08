@@ -515,11 +515,10 @@ test("current behaviour (pinned bug): length mismatch returns before the constan
   assert.deepEqual(sameLength, { ok: false, calls: 1 });
 });
 
-// Pin: an unauthenticated request that declares a large body gets its 401 at
-// once, but the connection stays open for as long as the client keeps
-// trickling body bytes, because requestTimeout is 0 and nothing closes the
-// socket after the rejection. Many such sockets can exhaust file descriptors.
-// Prerequisite: network reach to the port (same LAN or tailnet). No token.
+// Fixed (was pinned in #1): an unauthenticated request that declared a large
+// body got its 401 at once, but the connection stayed open for as long as
+// the client kept trickling body bytes, because requestTimeout is 0 and
+// nothing closed the socket after the rejection.
 function unauthHeldOpen(port, holdMs) {
   return new Promise((resolve, reject) => {
     const socket = net.connect(port, "127.0.0.1", () => {
@@ -544,20 +543,21 @@ function unauthHeldOpen(port, holdMs) {
   });
 }
 
-test("a rejected unauthenticated upload does not keep its connection", { todo: "pinned bug: socket kept open after 401 with unread body" }, async () => {
+test("a rejected unauthenticated upload does not keep its connection", async () => {
   await withServer({}, async ({ port }) => {
-    const { status, stillOpen } = await unauthHeldOpen(port, 1500);
+    const { status, stillOpen, response } = await unauthHeldOpen(port, 1500);
     assert.equal(status, 401);
+    assert.match(response, /connection: close/i);
     assert.equal(stillOpen, false, "server should close the socket after rejecting");
   });
 });
 
-test("current behaviour (pinned bug): unauthenticated client keeps the socket open after 401", async () => {
-  await withServer({}, async ({ port }) => {
-    const { status, stillOpen, response } = await unauthHeldOpen(port, 1500);
-    assert.equal(status, 401);
-    assert.doesNotMatch(response, /connection: close/i);
-    assert.equal(stillOpen, true);
+test("rate-limited requests also close their connection", async () => {
+  await withServer({ rateMax: 1 }, async ({ port }) => {
+    await request(port, { pathname: "/api/items", headers: auth() });
+    const limited = await request(port, { pathname: "/api/items", headers: auth() });
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.connection, "close");
   });
 });
 

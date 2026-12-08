@@ -144,9 +144,13 @@ function notFound(res) {
   json(res, 404, { error: "not_found" });
 }
 
+// Rejections close the connection: the client may still be sending a large
+// request body (requestTimeout is 0 for slow uploads), and nothing will read
+// it, so keeping the socket would only hold a file descriptor open.
 function unauthorized(res) {
   json(res, 401, { error: "unauthorized" }, {
     "www-authenticate": 'Bearer realm="phone-file-drop"',
+    connection: "close",
   });
 }
 
@@ -758,7 +762,7 @@ function createBridge(config, logger = console) {
       }
 
       if (url.pathname.startsWith("/api/")) {
-        if (!limiter.check(req)) return json(res, 429, { error: "rate_limited" });
+        if (!limiter.check(req)) return json(res, 429, { error: "rate_limited" }, { connection: "close" });
         if (!checkToken(req, config.token)) return unauthorized(res);
       }
 
