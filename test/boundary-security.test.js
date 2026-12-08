@@ -798,17 +798,20 @@ test("malformed multipart input is answered without crashing", async () => {
     const cases = [
       ["no boundary", "multipart/form-data", "anything", 400],
       ["empty boundary", "multipart/form-data; boundary=", "anything", 400],
-      ["boundary not in body", "multipart/form-data; boundary=zzz", "no delimiters here", 200],
-      ["only closing delimiter", "multipart/form-data; boundary=b", "--b--\r\n", 200],
+      // Nothing stored means no 200: each of these parses to zero files.
+      ["boundary not in body", "multipart/form-data; boundary=zzz", "no delimiters here", 400],
+      ["only closing delimiter", "multipart/form-data; boundary=b", "--b--\r\n", 400],
       ["LF-only line endings", "multipart/form-data; boundary=b",
-        "--b\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\n\nx\n--b--\n", 200],
-      ["part without headers", "multipart/form-data; boundary=b", "--b\r\n\r\nx\r\n--b--\r\n", 200],
+        "--b\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\n\nx\n--b--\n", 400],
+      ["part without headers", "multipart/form-data; boundary=b", "--b\r\n\r\nx\r\n--b--\r\n", 400],
       ["no closing delimiter", "multipart/form-data; boundary=b",
-        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx", 200],
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx", 400],
+      ["only an empty file", "multipart/form-data; boundary=b",
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"e.txt\"\r\n\r\n\r\n--b--\r\n", 400],
       ["quoted boundary", "multipart/form-data; boundary=\"q q\"",
         "--q q\r\nContent-Disposition: form-data; name=\"file\"; filename=\"q.txt\"\r\n\r\nq\r\n--q q--\r\n", 200],
       ["not multipart at all", "application/json", "{\"a\":1}", 400],
-      ["binary junk", "multipart/form-data; boundary=b", Buffer.from([0, 255, 13, 10, 45, 45, 98, 0, 1, 2]), 200],
+      ["binary junk", "multipart/form-data; boundary=b", Buffer.from([0, 255, 13, 10, 45, 45, 98, 0, 1, 2]), 400],
     ];
     for (const [label, contentType, body, expected] of cases) {
       const res = await request(port, {
@@ -819,6 +822,9 @@ test("malformed multipart input is answered without crashing", async () => {
       });
       assert.equal(res.status, expected, label);
       assert.notEqual(res.status, 500, label);
+      if (expected === 400 && label !== "not multipart at all" && !label.includes("boundary")) {
+        assert.deepEqual(JSON.parse(res.body), { error: "no_files" }, label);
+      }
     }
     // Only the well-formed quoted-boundary case stores a file. The part with
     // no closing delimiter is dropped as incomplete.
@@ -945,35 +951,121 @@ test("current behaviour (pinned bug): non-string JSON text is stringified and st
   ]);
 });
 
-// Pin: files are written one by one; if a later write fails (disk full,
-// .meta removed, permissions) the response is 500 server_error, but the data
-// files already written stay in the inbox without the client knowing, so a
-// retry duplicates them. Reproduced here by removing .meta before the upload.
-// Prerequisite: a valid token plus a write failure on the Mac (disk full,
-// inbox tidied while running). Not attacker-triggerable without the token.
-async function partialBatchProbe() {
-  return withServer({}, async ({ port, inbox }) => {
+// Fixed (was pinned in #1): files were written one by one; if a later write
+// failed the response was 500 server_error while the files already written
+// stayed in the inbox without the client knowing, so a retry duplicated
+// them. /api/text had the same shape (its .txt stayed when the .meta write
+// failed). Now nothing already saved is deleted, the failing item leaves no
+// half-written piece, and the response lists what was saved and what failed.
+
+// Makes the nth data-file write (a write outside .meta) fail with ENOSPC
+// after writing a few bytes, the way a full disk does.
+async function withFailingDataWrite(nth, fn) {
+  const original = fs.writeFileSync;
+  let dataWrites = 0;
+  fs.writeFileSync = function patched(file, data, options) {
+    if (typeof file === "string" && !file.includes(`${path.sep}.meta${path.sep}`)) {
+      dataWrites += 1;
+      if (dataWrites === nth) {
+        original.call(fs, file, Buffer.from(data).subarray(0, 2), options);
+        throw Object.assign(new Error(`ENOSPC: no space left on device, write '${file}'`), { code: "ENOSPC" });
+      }
+    }
+    return original.call(fs, file, data, options);
+  };
+  try {
+    return await fn();
+  } finally {
+    fs.writeFileSync = original;
+  }
+}
+
+test("a batch with one failed file keeps the saved ones and reports both", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const res = await withFailingDataWrite(2, () => upload(port, [
+      { name: "file", filename: "one.txt", data: "1111" },
+      { name: "file", filename: "two.txt", data: "2222" },
+      { name: "file", filename: "three.txt", data: "3333" },
+    ]));
+    assert.equal(res.status, 207);
+    const body = JSON.parse(res.body);
+    assert.equal(body.ok, false);
+    assert.equal(body.error, "partial_failure");
+    assert.deepEqual(body.saved.map((item) => item.name.replace(/^.*_/, "")), ["one.txt", "three.txt"]);
+    assert.deepEqual(body.failed, [{ name: "two.txt", error: "write_failed", code: "ENOSPC" }]);
+    // Saved files are whole and keep their metadata; the failed one left no partial file.
+    const files = dataFiles(inbox).sort();
+    assert.deepEqual(files, body.saved.map((item) => item.name).sort());
+    for (const item of body.saved) {
+      assert.equal(fs.readFileSync(path.join(inbox, item.name), "utf8").length, 4);
+      assert.ok(fs.existsSync(path.join(inbox, ".meta", `${item.name}.json`)));
+    }
+    assert.equal(fs.readdirSync(path.join(inbox, ".meta")).length, 2);
+    assert.equal(res.body.includes(inbox), false, "failure reasons must not carry paths");
+  });
+});
+
+test("a batch where every file fails is not a 200 and leaves nothing behind", async () => {
+  await withServer({}, async ({ port, inbox }) => {
     fs.rmSync(path.join(inbox, ".meta"), { recursive: true, force: true });
     const res = await upload(port, [
       { name: "file", filename: "one.txt", data: "1" },
       { name: "file", filename: "two.txt", data: "2" },
     ]);
-    return { status: res.status, body: JSON.parse(res.body), files: dataFiles(inbox) };
+    assert.equal(res.status, 500);
+    assert.deepEqual(JSON.parse(res.body), {
+      ok: false,
+      error: "server_error",
+      saved: [],
+      failed: [
+        { name: "one.txt", error: "write_failed", code: "ENOENT" },
+        { name: "two.txt", error: "write_failed", code: "ENOENT" },
+      ],
+    });
+    assert.deepEqual(dataFiles(inbox), [], "no data file without its metadata");
   });
-}
-
-test("a failed upload batch leaves no files behind", { todo: "pinned bug: earlier files kept after a 500" }, async () => {
-  const { status, files } = await partialBatchProbe();
-  assert.equal(status, 500);
-  assert.deepEqual(files, [], "an error response should not leave stored files");
 });
 
-test("current behaviour (pinned bug): failed batch reports 500 but keeps the first file", async () => {
-  const { status, body, files } = await partialBatchProbe();
-  assert.equal(status, 500);
-  assert.deepEqual(body, { error: "server_error" });
-  assert.equal(files.length, 1);
-  assert.match(files[0], /_one\.txt$/);
+test("text endpoint reports a failed write the same way and leaves no orphan .txt", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    fs.rmSync(path.join(inbox, ".meta"), { recursive: true, force: true });
+    const res = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain" },
+      body: "hello",
+    });
+    assert.equal(res.status, 500);
+    assert.deepEqual(JSON.parse(res.body), {
+      ok: false,
+      error: "server_error",
+      saved: [],
+      failed: [{ name: "text", error: "write_failed", code: "ENOENT" }],
+    });
+    assert.deepEqual(dataFiles(inbox), []);
+  });
+  await withServer({}, async ({ port }) => {
+    const ok = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain" },
+      body: "hello",
+    });
+    assert.equal(ok.status, 200);
+    const body = JSON.parse(ok.body);
+    assert.equal(body.ok, true);
+    assert.deepEqual(body.failed, []);
+    assert.equal(body.saved.length, 1);
+  });
+});
+
+test("the phone page reports partial and failed uploads instead of plain success", async () => {
+  await withServer({}, async ({ port }) => {
+    const page = (await request(port, { pathname: "/" })).body;
+    assert.match(page, /describeFailed\(data\.failed\)/);
+    assert.match(page, /部分文件没存上/);
+    assert.match(page, /no_files:/);
+  });
 });
 
 // ---------------------------------------------------------------------------

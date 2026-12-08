@@ -507,6 +507,15 @@ async function apiFetch(url, options) {
   return response;
 }
 
+const ERROR_TEXT = {
+  no_files: "没有文件被保存（可能选了空文件）",
+  server_error: "Mac 上写入失败，什么都没存上",
+};
+
+function describeFailed(failed) {
+  return (failed || []).map((item) => item.name + "（" + item.code + "）").join(", ");
+}
+
 async function responseData(response) {
   const text = await response.text();
   let data;
@@ -515,7 +524,10 @@ async function responseData(response) {
   } catch {
     data = { error: text || response.statusText };
   }
-  if (!response.ok) throw new Error((data.error || response.statusText) + " (HTTP " + response.status + ")");
+  if (!response.ok) {
+    const failed = describeFailed(data.failed);
+    throw new Error((ERROR_TEXT[data.error] || data.error || response.statusText) + (failed ? "：" + failed : "") + " (HTTP " + response.status + ")");
+  }
   return data;
 }
 
@@ -569,12 +581,14 @@ async function uploadForm(form) {
   });
   const data = await responseData(res);
   const names = (data.saved || []).map((item) => item.name);
+  const failed = describeFailed(data.failed);
   if (!names.length) {
-    log("没有文件被保存（可能选了空文件）", "bad");
+    log(failed ? "没有文件存上：" + failed : ERROR_TEXT.no_files, "bad");
     return data;
   }
   applyPrompt(names);
   log("上传成功: " + names.join(", "), "ok");
+  if (failed) log("部分文件没存上，需要重传：" + failed, "bad");
   log("下一步：复制下面已更新的收件箱指令（已含本次文件名）。");
   return data;
 }
@@ -637,6 +651,45 @@ if (localStorage.getItem(TOKEN_KEY)) connect();
 </html>`;
 }
 
+function errorCode(err) {
+  return err && typeof err.code === "string" && /^E[A-Z0-9]+$/.test(err.code) ? err.code : "unknown";
+}
+
+function removeQuietly(filePath) {
+  try {
+    fs.unlinkSync(filePath);
+  } catch {
+    // Already gone or never created.
+  }
+}
+
+// Writes one item (data file + .meta record). Returns null on success or the
+// error code on failure. On failure only this item's own pieces are removed,
+// so no half-written file stays behind; items saved earlier are untouched.
+// "wx" never overwrites, so a cleanup can only remove what this call wrote.
+function storeItem(dataPath, metaPath, data, meta) {
+  let stage = "data";
+  try {
+    fs.writeFileSync(dataPath, data, { flag: "wx" });
+    stage = "meta";
+    fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), { flag: "wx" });
+    return null;
+  } catch (err) {
+    if (stage === "meta" || err.code !== "EEXIST") removeQuietly(dataPath);
+    if (stage === "meta" && err.code !== "EEXIST") removeQuietly(metaPath);
+    return errorCode(err);
+  }
+}
+
+// One response shape for every write endpoint. saved lists what is in the
+// inbox now; failed lists what is not, with the reason. All saved: 200.
+// Some saved: 207 partial_failure. None saved: 500 server_error.
+function storeResult(res, saved, failed) {
+  if (failed.length === 0) return json(res, 200, { ok: true, saved, failed });
+  if (saved.length > 0) return json(res, 207, { ok: false, error: "partial_failure", saved, failed });
+  return json(res, 500, { ok: false, error: "server_error", saved, failed });
+}
+
 async function handlePost(req, res, pathname, config) {
   const metaDir = path.join(config.inbox, ".meta");
   try {
@@ -657,17 +710,17 @@ async function handlePost(req, res, pathname, config) {
       const kind = safeName(parsed.fields.kind || "upload");
 
       // 任意文件类型都收（File Drop 不该只接受图片/音视频）；空 part 直接忽略。
-      // 先过滤再统一写入，避免"前 N 个已落盘、第 N+1 个出错却报失败"的失真反馈。
+      // 逐个写入；某个文件写失败时只清掉它自己写了一半的部分，已存好的不删，
+      // 响应如实列出哪些存了、哪些没存上及原因。
       const files = parsed.files.filter((file) => file.data.length);
+      if (!files.length) return json(res, 400, { error: "no_files" });
       const saved = [];
+      const failed = [];
 
       for (const file of files) {
         const id = `${nowStamp()}_${kind}_${crypto.randomBytes(4).toString("hex")}`;
         const name = `${id}_${file.filename}`;
-        const out = path.join(config.inbox, name);
-        const meta = path.join(metaDir, `${name}.json`);
-        fs.writeFileSync(out, file.data);
-        fs.writeFileSync(meta, JSON.stringify({
+        const code = storeItem(path.join(config.inbox, name), path.join(metaDir, `${name}.json`), file.data, {
           id,
           kind,
           originalName: file.originalName,
@@ -677,11 +730,12 @@ async function handlePost(req, res, pathname, config) {
           receivedAt: new Date().toISOString(),
           remote: clientKey(req, config.trustProxy),
           userAgent: req.headers["user-agent"] || "",
-        }, null, 2));
-        saved.push({ name, mime: file.mime, size: file.data.length });
+        });
+        if (code) failed.push({ name: file.filename, error: "write_failed", code });
+        else saved.push({ name, mime: file.mime, size: file.data.length });
       }
 
-      return json(res, 200, { ok: true, saved });
+      return storeResult(res, saved, failed);
     }
 
     if (pathname === "/api/text") {
@@ -712,8 +766,7 @@ async function handlePost(req, res, pathname, config) {
       const id = `${nowStamp()}_text_${crypto.randomBytes(4).toString("hex")}`;
       const name = `${id}.txt`;
       const size = Buffer.byteLength(text, "utf8");
-      fs.writeFileSync(path.join(config.inbox, name), text, "utf8");
-      fs.writeFileSync(path.join(metaDir, `${name}.json`), JSON.stringify({
+      const code = storeItem(path.join(config.inbox, name), path.join(metaDir, `${name}.json`), Buffer.from(text, "utf8"), {
         id,
         kind: "text",
         name,
@@ -722,9 +775,9 @@ async function handlePost(req, res, pathname, config) {
         receivedAt: new Date().toISOString(),
         remote: clientKey(req, config.trustProxy),
         userAgent: req.headers["user-agent"] || "",
-      }, null, 2));
-
-      return json(res, 200, { ok: true, saved: [{ name, mime: "text/plain", size }] });
+      });
+      if (code) return storeResult(res, [], [{ name: "text", error: "write_failed", code }]);
+      return storeResult(res, [{ name, mime: "text/plain", size }], []);
     }
 
     notFound(res);
