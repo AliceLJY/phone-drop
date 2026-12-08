@@ -16,6 +16,7 @@ const http = require("node:http");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const vm = require("node:vm");
 
 const { checkToken, createBridge, loadConfig, parseMultipart, safeName, validateConfig } = require("../server");
 
@@ -1175,12 +1176,67 @@ test("failed writes log the stored file name and error code, never the inbox pat
   });
 });
 
-test("the phone page reports partial and failed uploads instead of plain success", async () => {
-  await withServer({}, async ({ port }) => {
+// Runs the page's own response handling (ERROR_TEXT .. responseData, cut out
+// of the served page) against real server answers, so the wording is checked
+// against what the Mac actually reported rather than by string search.
+function pageResponseHandling(page) {
+  const start = page.indexOf("const ERROR_TEXT = {");
+  const end = page.indexOf("async function connect()");
+  assert.ok(start > 0 && end > start, "page script layout changed");
+  const sandbox = {};
+  vm.runInNewContext(`${page.slice(start, end)}\nthis.responseData = responseData;`, sandbox);
+  return async (res) => {
+    try {
+      return { data: await sandbox.responseData({
+        ok: res.status >= 200 && res.status < 300,
+        status: res.status,
+        statusText: "",
+        text: async () => res.body,
+      }) };
+    } catch (err) {
+      return { message: err.message };
+    }
+  };
+}
+
+test("the phone page words failures from the response's saved and failed lists", async () => {
+  await withServer({}, async ({ port, inbox }) => {
     const page = (await request(port, { pathname: "/" })).body;
-    assert.match(page, /describeFailed\(data\.failed\)/);
-    assert.match(page, /部分文件没存上/);
-    assert.match(page, /no_files:/);
+    const handle = pageResponseHandling(page);
+
+    // 207: some saved. Not thrown; uploadForm logs saved and failed.
+    const partial = await handle(await withFailingDataWrite(2, () => upload(port, [
+      { name: "file", filename: "one.txt", data: "1" },
+      { name: "file", filename: "two.txt", data: "2" },
+      { name: "file", filename: "empty.txt", data: "" },
+    ])));
+    assert.equal(partial.data.saved.length, 1);
+    assert.match(page, /if \(failed\) log\("部分文件没存上：" \+ failed/);
+    // uploadForm no longer has a branch for a 2xx with nothing saved.
+    assert.equal(page.includes("没有文件存上"), false);
+
+    // 500 with every write failed: says nothing was saved and names each file.
+    fs.rmSync(path.join(inbox, ".meta"), { recursive: true, force: true });
+    const allFailed = await handle(await upload(port, [
+      { name: "file", filename: "a.txt", data: "1" },
+      { name: "file", filename: "b.txt", data: "" },
+    ]));
+    assert.equal(allFailed.message, "一个都没存上；没存上 2 个：a.txt（ENOENT）, b.txt（空文件） (HTTP 500)");
+
+    // A 500 that carries saved items is reported as such, not as "nothing saved".
+    const mixed = await handle({ status: 500, body: JSON.stringify({
+      ok: false, error: "server_error", saved: [{ name: "x_one.txt" }], failed: [{ name: "two.txt", code: "EIO" }],
+    }) });
+    assert.equal(mixed.message, "已存上 1 个：x_one.txt；没存上 1 个：two.txt（EIO） (HTTP 500)");
+
+    // A server_error without lists does not claim anything about storage.
+    const bare = await handle({ status: 500, body: JSON.stringify({ error: "server_error" }) });
+    assert.equal(bare.message, "Mac 上处理出错，没有返回存储结果 (HTTP 500)");
+    assert.equal(/什么都没存上/.test(page), false);
+
+    fs.mkdirSync(path.join(inbox, ".meta"));
+    const noFiles = await handle(await upload(port, [{ name: "file", filename: "z.txt", data: "" }]));
+    assert.equal(noFiles.message, "没有文件被保存（可能选了空文件） (HTTP 400)");
   });
 });
 

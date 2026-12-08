@@ -524,11 +524,22 @@ async function apiFetch(url, options) {
 
 const ERROR_TEXT = {
   no_files: "没有文件被保存（可能选了空文件）",
-  server_error: "Mac 上写入失败，什么都没存上",
+  server_error: "Mac 上处理出错，没有返回存储结果",
 };
 
 function describeFailed(failed) {
-  return (failed || []).map((item) => item.name + "（" + item.code + "）").join(", ");
+  return (failed || []).map((item) => item.name + "（" + (item.code === "empty_file" ? "空文件" : item.code) + "）").join(", ");
+}
+
+// What the response says is in the inbox now, from its saved and failed
+// lists. null when the response carries no such lists.
+function describeOutcome(data) {
+  if (!data || !Array.isArray(data.saved) || !Array.isArray(data.failed)) return null;
+  const parts = [data.saved.length
+    ? "已存上 " + data.saved.length + " 个：" + data.saved.map((item) => item.name).join(", ")
+    : "一个都没存上"];
+  if (data.failed.length) parts.push("没存上 " + data.failed.length + " 个：" + describeFailed(data.failed));
+  return parts.join("；");
 }
 
 async function responseData(response) {
@@ -540,8 +551,8 @@ async function responseData(response) {
     data = { error: text || response.statusText };
   }
   if (!response.ok) {
-    const failed = describeFailed(data.failed);
-    throw new Error((ERROR_TEXT[data.error] || data.error || response.statusText) + (failed ? "：" + failed : "") + " (HTTP " + response.status + ")");
+    const outcome = describeOutcome(data);
+    throw new Error((outcome || ERROR_TEXT[data.error] || data.error || response.statusText) + " (HTTP " + response.status + ")");
   }
   return data;
 }
@@ -594,16 +605,14 @@ async function uploadForm(form) {
     method: "POST",
     body: form,
   });
+  // 200 and 207 land here, and both always carry at least one saved item;
+  // every other status was thrown by responseData with its own wording.
   const data = await responseData(res);
-  const names = (data.saved || []).map((item) => item.name);
+  const names = data.saved.map((item) => item.name);
   const failed = describeFailed(data.failed);
-  if (!names.length) {
-    log(failed ? "没有文件存上：" + failed : ERROR_TEXT.no_files, "bad");
-    return data;
-  }
   applyPrompt(names);
   log("上传成功: " + names.join(", "), "ok");
-  if (failed) log("部分文件没存上，需要重传：" + failed, "bad");
+  if (failed) log("部分文件没存上：" + failed, "bad");
   log("下一步：复制下面已更新的收件箱指令（已含本次文件名）。");
   return data;
 }
