@@ -477,6 +477,32 @@ test("writes carrying a foreign or opaque Origin are refused; same-origin and Or
   });
 });
 
+test("behind a proxy that rewrites Host, writes from an ALLOWED_HOSTS origin pass", async () => {
+  // The proxy forwards to 127.0.0.1:<port>, so Host is the loopback address
+  // while the browser's Origin keeps the outside name.
+  const proxied = (port, origin) => request(port, {
+    method: "POST",
+    pathname: "/api/text",
+    headers: { ...auth(), "content-type": "text/plain", origin },
+    body: "via proxy",
+  });
+  await withServer({ allowedHosts: ["mac.tail1234.ts.net"] }, async ({ port, inbox }) => {
+    for (const origin of ["https://mac.tail1234.ts.net", "https://MAC.tail1234.ts.net", "http://mac.tail1234.ts.net:8443"]) {
+      const res = await proxied(port, origin);
+      assert.equal(res.status, 200, origin);
+    }
+    for (const origin of ["https://other.tail1234.ts.net", "https://mac.tail1234.ts.net.attacker.example", "null"]) {
+      const res = await proxied(port, origin);
+      assert.equal(res.status, 403, origin);
+    }
+    assert.equal(dataFiles(inbox).length, 3);
+  });
+  // Without the name in ALLOWED_HOSTS the same write is refused.
+  await withServer({}, async ({ port }) => {
+    assert.equal((await proxied(port, "https://mac.tail1234.ts.net")).status, 403);
+  });
+});
+
 test("ALLOWED_HOSTS is parsed, normalised and validated", () => {
   assert.deepEqual(loadConfig({ ALLOWED_HOSTS: " Mac.local , mac.tail1234.ts.net.,,[fd7a::1] " }).allowedHosts,
     ["mac.local", "mac.tail1234.ts.net", "fd7a::1"]);

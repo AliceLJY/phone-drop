@@ -201,16 +201,20 @@ function isAllowedHost(req, config) {
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 // CSRF guard: a write that carries an Origin must come from this service's
-// own origin (same host and port as the Host header). Requests without an
-// Origin header (curl, scripts) are not browser cross-site requests.
-function isAllowedOrigin(req) {
+// own origin (same host and port as the Host header), or from a host name
+// listed in ALLOWED_HOSTS (a reverse proxy that rewrites Host to this
+// service's own address leaves the browser's Origin on the outside name).
+// Requests without an Origin header (curl, scripts) are not browser
+// cross-site requests.
+function isAllowedOrigin(req, config = {}) {
   if (!WRITE_METHODS.has(req.method)) return true;
   const origin = req.headers.origin;
   if (origin === undefined) return true;
   try {
     const originUrl = new URL(origin);
     if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") return false;
-    if (originUrl.origin !== origin.replace(/\/$/, "")) return false;
+    if (originUrl.origin !== origin.toLowerCase().replace(/\/$/, "")) return false;
+    if ((config.allowedHosts || []).includes(normalizeHostname(originUrl.hostname))) return true;
     const own = new URL(`${originUrl.protocol}//${req.headers.host}`);
     return originUrl.host === own.host;
   } catch {
@@ -825,7 +829,7 @@ function createBridge(config, logger = console) {
       logger.log(`${new Date().toISOString()} ${req.method} ${url.pathname} ${clientKey(req, config.trustProxy)}`);
 
       if (!isAllowedHost(req, config)) return forbidden(res, "host_not_allowed");
-      if (!isAllowedOrigin(req)) return forbidden(res, "origin_not_allowed");
+      if (!isAllowedOrigin(req, config)) return forbidden(res, "origin_not_allowed");
 
       if (req.method === "GET" && url.pathname === "/") return html(res, page(config.maxBody));
       if (req.method === "GET" && url.pathname === "/api/health") {
