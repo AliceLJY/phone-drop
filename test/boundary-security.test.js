@@ -18,7 +18,7 @@ const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const { checkToken, createBridge, loadConfig, parseMultipart, safeName, validateConfig } = require("../server");
+const { allowedHostsProblem, checkToken, createBridge, loadConfig, parseMultipart, safeName, validateConfig } = require("../server");
 
 const TEST_TOKEN = "test-only-bridge-token-0123456789";
 
@@ -524,6 +524,47 @@ test("behind a proxy that rewrites Host, writes from an ALLOWED_HOSTS origin pas
   // Without the name in ALLOWED_HOSTS the same write is refused.
   await withServer({}, async ({ port }) => {
     assert.equal((await proxied(port, "https://mac.tail1234.ts.net")).status, 403);
+  });
+});
+
+// Without a token the Origin check is the only thing between a web page and
+// the inbox, so a name in ALLOWED_HOSTS must not let in every page served
+// under that name: another local web server on mac.local:3000 is a different
+// origin. With a token such a page still fails authentication, and the
+// proxy's outside port cannot be known, so the port is not compared there.
+test("without a token, an ALLOWED_HOSTS origin must also be this service's own scheme and port", async () => {
+  const write = (port, host, origin) => request(port, {
+    method: "POST",
+    pathname: "/api/text",
+    headers: { host, "content-type": "text/plain", origin },
+    body: "no token",
+  });
+  await withServer({ token: "", allowedHosts: ["mac.local"] }, async ({ port, inbox }) => {
+    const rewritten = `127.0.0.1:${port}`;
+    const direct = `mac.local:${port}`;
+    for (const [host, origin] of [
+      [rewritten, "http://mac.local:3000"],
+      [rewritten, "http://mac.local"],
+      [rewritten, "https://mac.local"],
+      [rewritten, `https://mac.local:${port}`],
+      [direct, "http://mac.local:3000"],
+    ]) {
+      const res = await write(port, host, origin);
+      assert.equal(res.status, 403, `${host} <- ${origin}`);
+      assert.equal(JSON.parse(res.body).error, "origin_not_allowed");
+    }
+    assert.equal(dataFiles(inbox).length, 0);
+    for (const [host, origin] of [
+      [direct, `http://mac.local:${port}`],
+      [rewritten, `http://mac.local:${port}`],
+      [rewritten, `http://MAC.local:${port}`],
+      // A proxy that keeps Host still matches on Host, as before.
+      ["mac.local", "https://mac.local"],
+    ]) {
+      const res = await write(port, host, origin);
+      assert.equal(res.status, 200, `${host} <- ${origin}`);
+    }
+    assert.equal(dataFiles(inbox).length, 4);
   });
 });
 
@@ -1356,4 +1397,85 @@ test("unparseable request targets get 400 and are not logged as server errors", 
       assert.equal(line.includes("\n    at "), false, "no stack trace in the log");
     }
   });
+});
+
+// The installer and the service share one rule for ALLOWED_HOSTS entries
+// (allowedHostProblem in server.js). The installer is stricter in one point:
+// an empty entry is a typo there, while loadConfig drops it.
+test("allowedHostsProblem names the entry the installer must refuse", () => {
+  for (const good of ["mac.local", "mac.tail1234.ts.net,Mac.local", " Mac.local , 100.64.0.7 ", "fd7a::1", "[fd7a::1]", "mac.local."]) {
+    assert.equal(allowedHostsProblem(good), "", good);
+  }
+  for (const [bad, named] of [
+    ["mac.local:8765", /entry 1 \("mac\.local:8765"\).*has a port/],
+    ["mac.local,100.64.0.7:8765", /entry 2 \("100\.64\.0\.7:8765"\).*has a port/],
+    ["mac.local,[fd7a::1]:8765", /entry 2 .*has a port/],
+    ["mac.local,,x.local", /entry 2 of 3 is empty/],
+    ["mac.local,", /entry 2 of 2 is empty/],
+    [",mac.local", /entry 1 of 2 is empty/],
+    [" ", /entry 1 of 1 is empty/],
+    ["mac.local, ,x.local", /entry 2 of 3 is empty/],
+    ["mac local", /entry 1 \("mac local"\) is not accepted/],
+    ["mac.local,a\tb", /entry 2 .* is not accepted/],
+    ["*.ts.net", /entry 1 \("\*\.ts\.net"\) is not accepted/],
+    ["mac.local,*", /entry 2 \("\*"\) is not accepted/],
+    ["http://mac.local", /entry 1 .* is not accepted/],
+    ["mac.local/x", /entry 1 .* is not accepted/],
+    ["$(id)", /entry 1 .* is not accepted/],
+  ]) {
+    assert.match(allowedHostsProblem(bad), named, bad);
+    // Whatever the installer refuses for its content, the service refuses or
+    // ignores too; it never accepts an entry the installer rejected as invalid.
+    if (!/is empty/.test(allowedHostsProblem(bad))) {
+      assert.throws(() => validateConfig(loadConfig({ ALLOWED_HOSTS: bad, INBOX: "/nonexistent" })), /ALLOWED_HOSTS/, bad);
+    }
+  }
+});
+
+// Runs the real installer, but only with values it must refuse, and checks
+// that it stops before writing anything. HOME is a temp directory and a stub
+// launchctl is first in PATH, so even a broken check could not load a service
+// or touch the real LaunchAgents folder.
+test("the installer refuses a bad BRIDGE_ALLOWED_HOSTS before writing anything", (t) => {
+  if (process.platform === "win32") return t.skip("bash installer");
+  const { spawnSync } = require("node:child_process");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "phone-drop-installer-"));
+  const stubDir = path.join(home, "stub-bin");
+  fs.mkdirSync(stubDir);
+  fs.writeFileSync(path.join(stubDir, "launchctl"), "#!/bin/sh\necho launchctl-must-not-run >&2\nexit 97\n", { mode: 0o755 });
+  const script = path.join(__dirname, "..", "scripts", "install-launchd.sh");
+  try {
+    for (const [value, named] of [
+      ["mac.local:8765", /entry 1 \("mac\.local:8765"\).*has a port/],
+      ["mac.local,,x.local", /entry 2 of 3 is empty/],
+      ["mac.local,a b", /entry 2 \("a b"\) is not accepted/],
+      ["*.ts.net", /entry 1 \("\*\.ts\.net"\) is not accepted/],
+      ["mac.local,$(touch " + path.join(home, "pwned") + ")", /entry 2 .* is not accepted/],
+    ]) {
+      const run = spawnSync("bash", [script], {
+        encoding: "utf8",
+        timeout: 20_000,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          HOME: home,
+          PATH: `${stubDir}:/usr/bin:/bin`,
+          BRIDGE_NODE_BIN: process.execPath,
+          BRIDGE_TOKEN: TEST_TOKEN,
+          BRIDGE_LISTEN_HOSTS: "127.0.0.1",
+          BRIDGE_ALLOWED_HOSTS: value,
+        },
+      });
+      assert.equal(run.status, 1, `${value}: ${run.stderr}`);
+      assert.match(run.stderr, /^BRIDGE_ALLOWED_HOSTS: /, value);
+      assert.match(run.stderr, named, value);
+      assert.doesNotMatch(run.stderr, /launchctl-must-not-run/, value);
+      assert.ok(!run.stderr.includes(TEST_TOKEN) && !run.stdout.includes(TEST_TOKEN), "token must not be printed");
+      // The script's exit trap always creates an empty ~/.Trash; nothing else
+      // (no token file, no Library/LaunchAgents, no inbox) may appear.
+      assert.deepEqual(fs.readdirSync(home).filter((name) => name !== ".Trash").sort(), ["stub-bin"], `${value}: nothing may be written under HOME`);
+      assert.deepEqual(fs.readdirSync(path.join(home, ".Trash")), [], value);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

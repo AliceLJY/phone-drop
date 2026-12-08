@@ -81,6 +81,21 @@ if [[ "$node_bin" != /* || ! -x "$node_bin" ]]; then
   echo "BRIDGE_NODE_BIN must resolve to an executable absolute path." >&2
   exit 1
 fi
+if [[ -n "$allowed_hosts" ]]; then
+  # Same rule the service applies at startup: allowedHostProblem() in
+  # server.js, reached through allowedHostsProblem(). Checked here, before
+  # anything is written, so a bad value cannot be installed and then crash the
+  # service on every launch. The value travels in the environment, never in
+  # the command line or the script text.
+  if ! allowed_hosts_problem="$(PHONE_DROP_ALLOWED_HOSTS_CHECK="$allowed_hosts" "$node_bin" -e '
+    const problem = require(process.argv[1]).allowedHostsProblem(process.env.PHONE_DROP_ALLOWED_HOSTS_CHECK);
+    if (problem) { console.log(problem); process.exit(1); }
+  ' "$repo_dir/server.js" 2>&1)"; then
+    echo "BRIDGE_ALLOWED_HOSTS: ${allowed_hosts_problem:-could not be checked}" >&2
+    echo "List host names only, separated by commas, e.g. BRIDGE_ALLOWED_HOSTS=mac.tailnet.ts.net,Mac.local" >&2
+    exit 1
+  fi
+fi
 
 mkdir -p "$inbox" "$launch_agents_dir" "$logs_dir"
 if [[ -L "$token_dir" ]]; then
