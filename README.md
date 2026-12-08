@@ -110,7 +110,7 @@ BRIDGE_LISTEN_HOSTS=<address> BRIDGE_ALLOWED_HOSTS=mac.tailnet.ts.net,Mac.local 
 - `BRIDGE_TOKEN`: direct token input; at least 32 characters when any `HOSTS` entry is non-loopback.
 - `BRIDGE_TOKEN_FILE`: preferred launchd token source; must be a user-owned regular file with mode `600`.
 - `MAX_BODY`: upload limit in bytes; defaults to 200 MiB.
-- `ALLOWED_HOSTS`: optional comma-separated extra host names (no port) the page may be opened under, for example a MagicDNS name or `Mac.local`. Loopback spellings and the `HOSTS` addresses are always allowed.
+- `ALLOWED_HOSTS`: optional comma-separated extra host names (no port) the page may be opened under, for example a MagicDNS name or `Mac.local`. Loopback spellings and the `HOSTS` addresses are always allowed. An entry with a port (`mac.local:8765`) stops the service at startup, because it could never match.
 - `TRUST_PROXY`: defaults to false; enable only when direct access is restricted to a trusted proxy that overwrites the forwarded address or appends its directly observed client address.
 
 ## Upgrading from iphone-sensor-bridge-poc

@@ -110,7 +110,7 @@ BRIDGE_LISTEN_HOSTS=<地址> BRIDGE_ALLOWED_HOSTS=mac.tailnet.ts.net,Mac.local n
 - `BRIDGE_TOKEN`：直接提供 Token；存在非 loopback 监听地址时至少 32 字符。
 - `BRIDGE_TOKEN_FILE`：launchd 推荐的 Token 来源；必须是当前用户拥有、权限为 `600` 的普通文件。
 - `MAX_BODY`：单次上传字节上限，默认 200 MiB。
-- `ALLOWED_HOSTS`：可选，逗号分隔、不带端口的额外主机名，用来打开网页的名字，比如 MagicDNS 名字或 `Mac.local`。loopback 写法和 `HOSTS` 里的地址始终允许。
+- `ALLOWED_HOSTS`：可选，逗号分隔、不带端口的额外主机名，用来打开网页的名字，比如 MagicDNS 名字或 `Mac.local`。loopback 写法和 `HOSTS` 里的地址始终允许。写了端口（`mac.local:8765`）的值会让服务启动时直接报错退出，因为它永远匹配不上。
 - `TRUST_PROXY`：默认 false；只在直接访问已限制到可信反向代理，且代理会覆盖转发地址或追加它直接观察到的客户端地址时启用。
 
 ## 从 iphone-sensor-bridge-poc 升级

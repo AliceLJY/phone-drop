@@ -507,8 +507,17 @@ test("ALLOWED_HOSTS is parsed, normalised and validated", () => {
   assert.deepEqual(loadConfig({ ALLOWED_HOSTS: " Mac.local , mac.tail1234.ts.net.,,[fd7a::1] " }).allowedHosts,
     ["mac.local", "mac.tail1234.ts.net", "fd7a::1"]);
   assert.deepEqual(loadConfig({}).allowedHosts, []);
-  for (const bad of ["mac.local:8765".replace(":8765", "/x"), "a b", "http://mac.local"]) {
+  for (const bad of ["mac.local/x", "a b", "http://mac.local"]) {
     assert.throws(() => validateConfig(loadConfig({ ALLOWED_HOSTS: bad, INBOX: "/nonexistent" })), /ALLOWED_HOSTS/, bad);
+  }
+  // A value with a port loads but could never match, so startup refuses it
+  // and says to list host names only. Bare IPv6 addresses still pass.
+  for (const withPort of ["mac.local:8765", "Mac.local:8765", "100.64.0.7:8765", "[fd7a::1]:8765", "mac.local,mac.tail1234.ts.net:443"]) {
+    assert.throws(() => validateConfig(loadConfig({ ALLOWED_HOSTS: withPort, INBOX: "/nonexistent" })),
+      /ALLOWED_HOSTS.*port.*host names only/, withPort);
+  }
+  for (const ok of ["fd7a::1", "[fd7a:115c:a1e0::1]", "::1", "mac.local,100.64.0.7"]) {
+    assert.doesNotThrow(() => validateConfig(loadConfig({ ALLOWED_HOSTS: ok, INBOX: "/nonexistent" })), ok);
   }
 });
 

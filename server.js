@@ -100,7 +100,17 @@ function validateConfig(config) {
     throw new Error("BRIDGE_TOKEN must use Bearer-safe characters");
   }
   const allowedHosts = config.allowedHosts || [];
-  if (!Array.isArray(allowedHosts) || allowedHosts.some((host) => !/^[a-z0-9.:-]+$/.test(host))) {
+  if (!Array.isArray(allowedHosts)) {
+    throw new Error("ALLOWED_HOSTS must be a comma-separated list of host names or IP addresses, without ports");
+  }
+  // "mac.local:8765" would otherwise load fine and never match, because the
+  // Host check compares host names with the port already stripped. A colon
+  // followed by digits is only legal as part of a bare IPv6 address.
+  const withPort = allowedHosts.find((host) => /:\d+$/.test(host) && net.isIP(host) !== 6);
+  if (withPort) {
+    throw new Error(`ALLOWED_HOSTS entry "${withPort}" has a port; list host names only (e.g. mac.local), the port is ignored when matching`);
+  }
+  if (allowedHosts.some((host) => !/^[a-z0-9.:-]+$/.test(host) || (host.includes(":") && net.isIP(host) !== 6))) {
     throw new Error("ALLOWED_HOSTS must be a comma-separated list of host names or IP addresses, without ports");
   }
   if (config.hosts.some((host) => !isLoopbackHost(host)) && config.token.length < 32) {
