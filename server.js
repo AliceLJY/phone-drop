@@ -38,9 +38,14 @@ function loadConfig(env = process.env) {
     .filter(Boolean))];
   const tokenFile = typeof env.BRIDGE_TOKEN_FILE === "string" ? env.BRIDGE_TOKEN_FILE.trim() : "";
   const inlineToken = typeof env.BRIDGE_TOKEN === "string" ? env.BRIDGE_TOKEN.trim() : "";
+  const allowedHosts = [...new Set((env.ALLOWED_HOSTS || "")
+    .split(",")
+    .map((host) => normalizeHostname(host))
+    .filter(Boolean))];
 
   return {
     hosts,
+    allowedHosts,
     port: Number(env.PORT || 8765),
     token: inlineToken || (tokenFile ? readTokenFile(tokenFile) : ""),
     tokenFile,
@@ -50,6 +55,14 @@ function loadConfig(env = process.env) {
     rateWindowMs: RATE_WINDOW_MS,
     rateMax: RATE_MAX,
   };
+}
+
+function normalizeHostname(host) {
+  return String(host || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
 }
 
 function isLoopbackHost(host) {
@@ -85,6 +98,10 @@ function validateConfig(config) {
   }
   if (config.token && !/^[A-Za-z0-9._~+\/-]+=*$/.test(config.token)) {
     throw new Error("BRIDGE_TOKEN must use Bearer-safe characters");
+  }
+  const allowedHosts = config.allowedHosts || [];
+  if (!Array.isArray(allowedHosts) || allowedHosts.some((host) => !/^[a-z0-9.:-]+$/.test(host))) {
+    throw new Error("ALLOWED_HOSTS must be a comma-separated list of host names or IP addresses, without ports");
   }
   if (config.hosts.some((host) => !isLoopbackHost(host)) && config.token.length < 32) {
     throw new Error("A BRIDGE_TOKEN of at least 32 characters is required for every non-loopback listen address");
@@ -131,6 +148,70 @@ function unauthorized(res) {
   json(res, 401, { error: "unauthorized" }, {
     "www-authenticate": 'Bearer realm="phone-file-drop"',
   });
+}
+
+function forbidden(res, error) {
+  json(res, 403, { error }, { connection: "close" });
+}
+
+const WILDCARD_HOSTS = new Set(["0.0.0.0", "::"]);
+
+// Splits a Host header into its host name, or returns "" when it is not a
+// plain host[:port] or [ipv6][:port] value.
+function hostnameFromHeader(header) {
+  if (typeof header !== "string") return "";
+  const value = header.trim();
+  const bracketed = value.match(/^\[([0-9a-fA-F:.]+)\](?::\d{1,5})?$/);
+  if (bracketed) return normalizeHostname(bracketed[1]);
+  const plain = value.match(/^([A-Za-z0-9.-]+)(?::\d{1,5})?$/);
+  return plain ? normalizeHostname(plain[1]) : "";
+}
+
+function localInterfaceAddresses() {
+  const out = new Set();
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const entry of list || []) out.add(normalizeHostname(entry.address.split("%")[0]));
+  }
+  return out;
+}
+
+// DNS-rebinding guard: a browser page that rebinds its own name to this Mac
+// still sends its own name in Host, so only names this service is actually
+// reached by are served. Loopback spellings and the configured listen
+// addresses are always allowed; a wildcard listener also accepts this
+// machine's own interface addresses; ALLOWED_HOSTS adds names such as a
+// MagicDNS or .local name.
+function isAllowedHost(req, config) {
+  const hostname = hostnameFromHeader(req.headers.host);
+  if (!hostname) return false;
+  if (isLoopbackHost(hostname)) return true;
+  const listen = config.hosts.map(normalizeHostname);
+  if (listen.includes(hostname)) return true;
+  if ((config.allowedHosts || []).includes(hostname)) return true;
+  if (listen.some((host) => WILDCARD_HOSTS.has(host)) && net.isIP(hostname)) {
+    return localInterfaceAddresses().has(hostname);
+  }
+  return false;
+}
+
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+// CSRF guard: a write that carries an Origin must come from this service's
+// own origin (same host and port as the Host header). Requests without an
+// Origin header (curl, scripts) are not browser cross-site requests.
+function isAllowedOrigin(req) {
+  if (!WRITE_METHODS.has(req.method)) return true;
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  try {
+    const originUrl = new URL(origin);
+    if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") return false;
+    if (originUrl.origin !== origin.replace(/\/$/, "")) return false;
+    const own = new URL(`${originUrl.protocol}//${req.headers.host}`);
+    return originUrl.host === own.host;
+  } catch {
+    return false;
+  }
 }
 
 function clientKey(req, trustProxy = false) {
@@ -668,6 +749,9 @@ function createBridge(config, logger = console) {
       const url = new URL(req.url, "http://localhost");
       logger.log(`${new Date().toISOString()} ${req.method} ${url.pathname} ${clientKey(req, config.trustProxy)}`);
 
+      if (!isAllowedHost(req, config)) return forbidden(res, "host_not_allowed");
+      if (!isAllowedOrigin(req)) return forbidden(res, "origin_not_allowed");
+
       if (req.method === "GET" && url.pathname === "/") return html(res, page(config.maxBody));
       if (req.method === "GET" && url.pathname === "/api/health") {
         return json(res, 200, { ok: true, version: APP_VERSION });
@@ -767,6 +851,8 @@ module.exports = {
   closeServer,
   createBridge,
   createRateLimiter,
+  isAllowedHost,
+  isAllowedOrigin,
   isLoopbackHost,
   loadConfig,
   parseMultipart,

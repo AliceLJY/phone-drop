@@ -345,20 +345,19 @@ test("with no token configured, loopback mode serves every /api endpoint without
   });
 });
 
-// Pin: no-token loopback mode has no Origin or Host check, so any web page
-// open in a browser on the same Mac can write into the inbox with a plain
-// form POST (no preflight for text/plain or multipart), and a DNS-rebinding
-// page can read /api/items, which returns the absolute inbox path (and so the
-// macOS user name).
-// Prerequisite: the owner runs the README-documented loopback mode with no
-// BRIDGE_TOKEN, and opens an attacker's web page in a browser on that Mac
-// while the service is running. No token or network access needed.
-async function crossOriginProbe() {
-  return withServer({ token: "" }, async ({ port, inbox }) => {
+// Fixed (was pinned in #1): no-token loopback mode had no Origin or Host
+// check, so any web page open in a browser on the same Mac could write into
+// the inbox with a plain form POST (no preflight for text/plain or
+// multipart), and a DNS-rebinding page could read /api/items, which returns
+// the absolute inbox path (and so the macOS user name). Both checks now run
+// with and without a token.
+async function crossOriginProbe(overrides) {
+  return withServer(overrides, async ({ port, inbox }) => {
     const write = await request(port, {
       method: "POST",
       pathname: "/api/text",
       headers: {
+        ...(overrides.token === "" ? {} : auth()),
         "content-type": "text/plain",
         origin: "https://attacker.example",
         "sec-fetch-site": "cross-site",
@@ -367,25 +366,121 @@ async function crossOriginProbe() {
     });
     const read = await request(port, {
       pathname: "/api/items",
-      headers: { host: `attacker.example:${port}`, origin: `http://attacker.example:${port}` },
+      headers: {
+        ...(overrides.token === "" ? {} : auth()),
+        host: `attacker.example:${port}`,
+        origin: `http://attacker.example:${port}`,
+      },
     });
     return { write, read, files: dataFiles(inbox), inbox };
   });
 }
 
-test("no-token mode refuses cross-site writes and foreign Host headers", { todo: "pinned bug: no Origin/Host check in no-token mode" }, async () => {
-  const { write, read, files } = await crossOriginProbe();
-  assert.ok(write.status >= 400, `cross-site POST should be refused, got ${write.status}`);
-  assert.deepEqual(files, []);
-  assert.ok(read.status >= 400, `foreign Host should be refused, got ${read.status}`);
+for (const [label, overrides] of [["no-token mode", { token: "" }], ["token mode", {}]]) {
+  test(`${label} refuses cross-site writes and foreign Host headers`, async () => {
+    const { write, read, files, inbox } = await crossOriginProbe(overrides);
+    assert.equal(write.status, 403, write.body);
+    assert.deepEqual(JSON.parse(write.body), { error: "origin_not_allowed" });
+    assert.equal(write.headers.connection, "close");
+    assert.deepEqual(files, []);
+    assert.equal(read.status, 403, read.body);
+    assert.deepEqual(JSON.parse(read.body), { error: "host_not_allowed" });
+    assert.equal(read.body.includes(inbox), false);
+  });
+}
+
+test("only loopback spellings, listen addresses and ALLOWED_HOSTS pass the Host check", async () => {
+  await withServer({ token: "" }, async ({ port }) => {
+    const allowed = ["127.0.0.1", "127.0.0.2", "localhost", "LOCALHOST", "localhost.", "[::1]"];
+    const refused = ["attacker.example", "127.0.0.1.attacker.example", "localhost.attacker.example",
+      "0.0.0.0", "192.168.1.10", "x", "127.0.0.1@attacker.example", "[::1]x"];
+    for (const host of allowed) {
+      for (const pathname of ["/", "/api/health", "/api/items"]) {
+        const out = await rawRequest(port, `GET ${pathname} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n`);
+        assert.equal(statusOf(out), 200, `${host} ${pathname}`);
+      }
+    }
+    for (const host of refused) {
+      for (const pathname of ["/", "/api/health", "/api/items"]) {
+        const out = await rawRequest(port, `GET ${pathname} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n`);
+        assert.equal(statusOf(out), 403, `${host} ${pathname}`);
+      }
+    }
+    // Missing Host (HTTP/1.0) is refused too.
+    const noHost = await rawRequest(port, "GET /api/items HTTP/1.0\r\n\r\n");
+    assert.equal(statusOf(noHost.replace(/^HTTP\/1\.0/, "HTTP/1.1")), 403);
+  });
+
+  await withServer({ hosts: ["127.0.0.1", "100.64.0.7"], allowedHosts: ["mac.tail1234.ts.net"] }, async ({ port }) => {
+    for (const host of ["100.64.0.7", "mac.tail1234.ts.net", "MAC.tail1234.ts.net"]) {
+      const out = await rawRequest(port, `GET /api/health HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n`);
+      assert.equal(statusOf(out), 200, host);
+    }
+    const other = await rawRequest(port, `GET /api/health HTTP/1.1\r\nHost: other.tail1234.ts.net:${port}\r\nConnection: close\r\n\r\n`);
+    assert.equal(statusOf(other), 403);
+  });
 });
 
-test("current behaviour (pinned bug): no-token mode accepts a cross-site write and a foreign Host", async () => {
-  const { write, read, files, inbox } = await crossOriginProbe();
-  assert.equal(write.status, 200);
-  assert.equal(files.length, 1);
-  assert.equal(read.status, 200);
-  assert.equal(JSON.parse(read.body).inbox, inbox, "rebinding page learns the absolute inbox path");
+test("a wildcard listener accepts this machine's interface addresses, not arbitrary IPs or names", () => {
+  const { isAllowedHost } = require("../server");
+  const cfg = { hosts: ["0.0.0.0"], allowedHosts: [] };
+  const own = Object.values(os.networkInterfaces()).flat().filter(Boolean)
+    .map((entry) => entry.address)
+    .find((address) => net.isIPv4(address) && !address.startsWith("127."));
+  if (own) assert.equal(isAllowedHost({ headers: { host: `${own}:8765` } }, cfg), true, own);
+  assert.equal(isAllowedHost({ headers: { host: "127.0.0.1:8765" } }, cfg), true);
+  assert.equal(isAllowedHost({ headers: { host: "203.0.113.250:8765" } }, cfg), false);
+  assert.equal(isAllowedHost({ headers: { host: "attacker.example:8765" } }, cfg), false);
+});
+
+test("writes carrying a foreign or opaque Origin are refused; same-origin and Origin-less writes pass", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const post = (headers) => request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain", ...headers },
+      body: "origin check",
+    });
+    for (const origin of [
+      "https://attacker.example",
+      "null",
+      `http://127.0.0.1:${port + 1}`,
+      `https://localhost:${port}`.replace("https", "ftp"),
+      `http://localhost:${port}`,
+      "not a url",
+    ]) {
+      const res = await post({ origin });
+      assert.equal(res.status, 403, origin);
+      assert.deepEqual(JSON.parse(res.body), { error: "origin_not_allowed" });
+    }
+    assert.deepEqual(dataFiles(inbox), []);
+
+    assert.equal((await post({ origin: `http://127.0.0.1:${port}` })).status, 200);
+    assert.equal((await post({})).status, 200);
+    // Upload goes through the same check.
+    const { body, contentType } = multipart([{ name: "file", filename: "o.txt", data: "o" }]);
+    const crossUpload = await request(port, {
+      method: "POST",
+      pathname: "/api/upload",
+      headers: { ...auth(), origin: "https://attacker.example", "content-type": contentType },
+      body,
+    });
+    assert.equal(crossUpload.status, 403);
+    // Reads are not origin-checked (a cross-origin page cannot read the
+    // response without CORS headers, which are never sent).
+    const read = await request(port, { pathname: "/api/items", headers: { ...auth(), origin: "https://attacker.example" } });
+    assert.equal(read.status, 200);
+    assert.equal(dataFiles(inbox).length, 2);
+  });
+});
+
+test("ALLOWED_HOSTS is parsed, normalised and validated", () => {
+  assert.deepEqual(loadConfig({ ALLOWED_HOSTS: " Mac.local , mac.tail1234.ts.net.,,[fd7a::1] " }).allowedHosts,
+    ["mac.local", "mac.tail1234.ts.net", "fd7a::1"]);
+  assert.deepEqual(loadConfig({}).allowedHosts, []);
+  for (const bad of ["mac.local:8765".replace(":8765", "/x"), "a b", "http://mac.local"]) {
+    assert.throws(() => validateConfig(loadConfig({ ALLOWED_HOSTS: bad, INBOX: "/nonexistent" })), /ALLOWED_HOSTS/, bad);
+  }
 });
 
 // Pin: checkToken returns before calling timingSafeEqual when the lengths
@@ -429,7 +524,7 @@ function unauthHeldOpen(port, holdMs) {
   return new Promise((resolve, reject) => {
     const socket = net.connect(port, "127.0.0.1", () => {
       socket.write(
-        "POST /api/upload HTTP/1.1\r\nHost: x\r\n" +
+        "POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\n" +
         "Content-Type: multipart/form-data; boundary=b\r\nContent-Length: 900000\r\n\r\nabc",
       );
     });
@@ -663,7 +758,7 @@ test("an upload cut off mid-body leaves no file and the server keeps serving", a
     const cut = body.subarray(0, body.length - 500);
     await rawRequest(port, Buffer.concat([
       Buffer.from(
-        `POST /api/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n` +
+        `POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n` +
         `Content-Type: ${contentType}\r\nContent-Length: ${body.length}\r\n\r\n`,
         "latin1",
       ),
@@ -684,7 +779,7 @@ test("Content-Length shorter than the body never yields a truncated file", async
     for (const shortBy of [1, 10, 50, body.length - 20]) {
       const out = await rawRequest(port, Buffer.concat([
         Buffer.from(
-          `POST /api/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n` +
+          `POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n` +
           `Content-Type: ${contentType}\r\nContent-Length: ${body.length - shortBy}\r\n\r\n`,
           "latin1",
         ),
@@ -945,7 +1040,7 @@ test("error bodies and access logs never contain the token, inbox path or home d
     // A server_error caused by a filesystem failure (inbox removed).
     fs.rmSync(inbox, { recursive: true, force: true });
     collect(await request(port, { method: "POST", pathname: "/api/text", headers: auth(), body: "x" }));
-    const raw = await rawRequest(port, `GET // HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n`);
+    const raw = await rawRequest(port, `GET // HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n`);
     bodies.push(raw);
 
     const secrets = [TEST_TOKEN, inbox, os.homedir()].filter((value) => value && value !== "/");
@@ -985,7 +1080,7 @@ async function malformedTargetProbe() {
   return withServer({}, async ({ port, logger }) => {
     const statuses = [];
     for (const target of ["//", "//x:bad/api/items", "http://[::1"]) {
-      const out = await rawRequest(port, `GET ${target} HTTP/1.1\r\nHost: x\r\n\r\n`);
+      const out = await rawRequest(port, `GET ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`);
       statuses.push(statusOf(out));
     }
     const health = await request(port, { pathname: "/api/health" });

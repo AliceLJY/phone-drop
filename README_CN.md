@@ -37,6 +37,9 @@
 - 旧的 `x-bridge-token` 请求头不再接受。
 - 只要监听地址里有一个不是 loopback，启动时就必须通过 `BRIDGE_TOKEN` 或 `BRIDGE_TOKEN_FILE` 提供至少 32 字符、可用于 Bearer 的 Token，否则服务拒绝启动。仓库内不再提供固定或可预测的默认 Token。
 - 网页要求用户手动输入 Token，保存在 `localStorage` 中——跨标签页、重启浏览器都不会丢，直到点网页上的「忘记 Token」按钮清除；也支持用带 `?token=...` 的链接直接打开，存好后立刻从地址栏清掉。服务端访问日志只记录请求路径，不记录 query string。
+- 每个请求的 Host 必须是服务预期的地址：loopback 的几种写法（`127.x.x.x`、`localhost`、`[::1]`）、`HOSTS` 里的监听地址，或 `ALLOWED_HOSTS` 里列出的名字。监听 `0.0.0.0` 或 `::` 时，本机各网卡自己的地址也认。其他一律回 `403 host_not_allowed`。这样可以挡住 DNS rebinding 网页，它们是用自己的域名连到服务的。如果你用 MagicDNS 名字（`mac.tailnet.ts.net`）或 `Mac.local` 这类名字打开网页，把这个名字加进 `ALLOWED_HOSTS`。
+- 会写入的请求（`POST` 等非读取方法）如果带了 `Origin` 且不是服务自己的源，回 `403 origin_not_allowed`，别的网站没法用表单或 `fetch` 往收件箱里写东西。不带 `Origin` 的请求（curl、脚本）不受影响。这两道检查有没有设 Token 都生效。
+- **不设 Token 的模式只用于在这台 Mac 上试用。** 没有 Token 时，本机上任何能连到这个端口的东西（其他程序、其他用户）都能调用所有 `/api/*`。Host 和 Origin 检查能挡住普通网页，但开着无 Token 模式时不要浏览不信任的网站；真正使用前请设置 Token。
 - 默认忽略 `X-Forwarded-For`。只有服务确实位于可信反向代理之后，而且代理会用已验证的客户端地址覆盖该请求头，或追加它直接观察到的客户端地址时，才设置 `TRUST_PROXY=true`。限流使用最右侧的有效地址，标准追加模式下，客户端伪造在左侧的值不能绕过限流。原样透传客户端请求头的代理不安全，不能启用该选项。
 
 Tailscale 和 Bearer Token 管的是两层边界：Tailscale 决定哪些设备能连到这个 HTTP 服务，Token 决定哪些请求能查看收件箱信息或投递内容。不要把端口直接暴露到公网。直接走局域网时仍是明文 HTTP，只应在可信局域网或 Tailscale 路径中使用。
@@ -49,7 +52,7 @@ Tailscale 和 Bearer Token 管的是两层边界：Tailscale 决定哪些设备�
 
 ## 仅本机运行
 
-只监听 loopback 时可以不设 Token：
+只监听 loopback 时可以不设 Token。这个模式只适合在本机试用：开着它的时候不要浏览不信任的网页，真正使用前请设置 Token（见上面的安全边界）。
 
 ```sh
 npm start
@@ -101,6 +104,7 @@ BRIDGE_LISTEN_HOSTS=<你的 Tailscale 或局域网地址> npm run launchd:instal
 - `BRIDGE_TOKEN`：直接提供 Token；存在非 loopback 监听地址时至少 32 字符。
 - `BRIDGE_TOKEN_FILE`：launchd 推荐的 Token 来源；必须是当前用户拥有、权限为 `600` 的普通文件。
 - `MAX_BODY`：单次上传字节上限，默认 200 MiB。
+- `ALLOWED_HOSTS`：可选，逗号分隔、不带端口的额外主机名，用来打开网页的名字，比如 MagicDNS 名字或 `Mac.local`。loopback 写法和 `HOSTS` 里的地址始终允许。
 - `TRUST_PROXY`：默认 false；只在直接访问已限制到可信反向代理，且代理会覆盖转发地址或追加它直接观察到的客户端地址时启用。
 
 ## 从 iphone-sensor-bridge-poc 升级
