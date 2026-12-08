@@ -20,6 +20,7 @@ node_bin="${BRIDGE_NODE_BIN:-$(command -v node || true)}"
 uid="$(id -u)"
 token="${BRIDGE_TOKEN:-}"
 listen_hosts="${BRIDGE_LISTEN_HOSTS:-}"
+allowed_hosts="${BRIDGE_ALLOWED_HOSTS:-}"
 
 cleanup() {
   local candidate destination
@@ -68,6 +69,10 @@ if [[ "$listen_hosts" == *$'\n'* || "$listen_hosts" == *$'\r'* ]]; then
   echo "BRIDGE_LISTEN_HOSTS must not contain line breaks." >&2
   exit 1
 fi
+if [[ "$allowed_hosts" == *$'\n'* || "$allowed_hosts" == *$'\r'* ]]; then
+  echo "BRIDGE_ALLOWED_HOSTS must not contain line breaks." >&2
+  exit 1
+fi
 if [[ "$inbox" != /* || "$inbox" == *$'\n'* || "$inbox" == *$'\r'* ]]; then
   echo "BRIDGE_INBOX must be an absolute path without line breaks." >&2
   exit 1
@@ -106,6 +111,9 @@ cp "$plist_src" "$plist_tmp"
 /usr/bin/plutil -replace StandardOutPath -string "$stdout_log" "$plist_tmp"
 /usr/bin/plutil -replace StandardErrorPath -string "$stderr_log" "$plist_tmp"
 /usr/bin/plutil -replace EnvironmentVariables.HOSTS -string "$listen_hosts" "$plist_tmp"
+if [[ -n "$allowed_hosts" ]]; then
+  /usr/bin/plutil -insert EnvironmentVariables.ALLOWED_HOSTS -string "$allowed_hosts" "$plist_tmp"
+fi
 chmod 600 "$plist_tmp"
 mv "$plist_tmp" "$plist_dst"
 unset token BRIDGE_TOKEN

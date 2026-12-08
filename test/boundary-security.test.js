@@ -16,6 +16,7 @@ const http = require("node:http");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const vm = require("node:vm");
 
 const { checkToken, createBridge, loadConfig, parseMultipart, safeName, validateConfig } = require("../server");
 
@@ -82,6 +83,9 @@ function request(port, { method = "GET", pathname = "/", headers = {}, body } = 
       }));
     });
     req.on("error", reject);
+    // A deadline so a server that never answers fails the test instead of
+    // keeping the test process alive.
+    req.setTimeout(5_000, () => req.destroy(new Error(`${method} ${pathname} got no response within 5000 ms`)));
     if (body !== undefined) req.write(body);
     req.end();
   });
@@ -345,20 +349,19 @@ test("with no token configured, loopback mode serves every /api endpoint without
   });
 });
 
-// Pin: no-token loopback mode has no Origin or Host check, so any web page
-// open in a browser on the same Mac can write into the inbox with a plain
-// form POST (no preflight for text/plain or multipart), and a DNS-rebinding
-// page can read /api/items, which returns the absolute inbox path (and so the
-// macOS user name).
-// Prerequisite: the owner runs the README-documented loopback mode with no
-// BRIDGE_TOKEN, and opens an attacker's web page in a browser on that Mac
-// while the service is running. No token or network access needed.
-async function crossOriginProbe() {
-  return withServer({ token: "" }, async ({ port, inbox }) => {
+// Fixed (was pinned in #1): no-token loopback mode had no Origin or Host
+// check, so any web page open in a browser on the same Mac could write into
+// the inbox with a plain form POST (no preflight for text/plain or
+// multipart), and a DNS-rebinding page could read /api/items, which returns
+// the absolute inbox path (and so the macOS user name). Both checks now run
+// with and without a token.
+async function crossOriginProbe(overrides) {
+  return withServer(overrides, async ({ port, inbox }) => {
     const write = await request(port, {
       method: "POST",
       pathname: "/api/text",
       headers: {
+        ...(overrides.token === "" ? {} : auth()),
         "content-type": "text/plain",
         origin: "https://attacker.example",
         "sec-fetch-site": "cross-site",
@@ -367,31 +370,199 @@ async function crossOriginProbe() {
     });
     const read = await request(port, {
       pathname: "/api/items",
-      headers: { host: `attacker.example:${port}`, origin: `http://attacker.example:${port}` },
+      headers: {
+        ...(overrides.token === "" ? {} : auth()),
+        host: `attacker.example:${port}`,
+        origin: `http://attacker.example:${port}`,
+      },
     });
     return { write, read, files: dataFiles(inbox), inbox };
   });
 }
 
-test("no-token mode refuses cross-site writes and foreign Host headers", { todo: "pinned bug: no Origin/Host check in no-token mode" }, async () => {
-  const { write, read, files } = await crossOriginProbe();
-  assert.ok(write.status >= 400, `cross-site POST should be refused, got ${write.status}`);
-  assert.deepEqual(files, []);
-  assert.ok(read.status >= 400, `foreign Host should be refused, got ${read.status}`);
+for (const [label, overrides] of [["no-token mode", { token: "" }], ["token mode", {}]]) {
+  test(`${label} refuses cross-site writes and foreign Host headers`, async () => {
+    const { write, read, files, inbox } = await crossOriginProbe(overrides);
+    assert.equal(write.status, 403, write.body);
+    assert.deepEqual(JSON.parse(write.body), { error: "origin_not_allowed" });
+    assert.equal(write.headers.connection, "close");
+    assert.deepEqual(files, []);
+    assert.equal(read.status, 403, read.body);
+    assert.deepEqual(JSON.parse(read.body), { error: "host_not_allowed" });
+    assert.equal(read.body.includes(inbox), false);
+  });
+}
+
+test("a refused Host is logged on the Mac with the name and how to allow it", async () => {
+  await withServer({ token: "" }, async ({ port, logger }) => {
+    const refusedLines = () => logger.lines.filter((line) => line.includes("refused host"));
+    await rawRequest(port, `GET /api/health HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n`);
+    assert.equal(refusedLines().length, 0, "an allowed Host logs nothing extra");
+
+    const out = await rawRequest(port, `GET /api/health HTTP/1.1\r\nHost: Mac.local:${port}\r\nConnection: close\r\n\r\n`);
+    assert.equal(statusOf(out), 403);
+    assert.equal(refusedLines().length, 1);
+    assert.match(refusedLines()[0], /refused host mac\.local: to allow it, add it to ALLOWED_HOSTS$/);
+
+    // A Host that is not a plain name is logged as a placeholder, not echoed.
+    await rawRequest(port, `GET / HTTP/1.1\r\nHost: evil"<script>:${port}\r\nConnection: close\r\n\r\n`);
+    await rawRequest(port, "GET /api/items HTTP/1.0\r\n\r\n");
+    const lines = refusedLines();
+    assert.equal(lines.length, 3);
+    for (const line of lines.slice(1)) {
+      assert.match(line, /refused host \(missing or malformed Host\): to allow it, add it to ALLOWED_HOSTS$/);
+      assert.equal(line.includes("<script>"), false);
+    }
+  });
 });
 
-test("current behaviour (pinned bug): no-token mode accepts a cross-site write and a foreign Host", async () => {
-  const { write, read, files, inbox } = await crossOriginProbe();
-  assert.equal(write.status, 200);
-  assert.equal(files.length, 1);
-  assert.equal(read.status, 200);
-  assert.equal(JSON.parse(read.body).inbox, inbox, "rebinding page learns the absolute inbox path");
+test("only loopback spellings, listen addresses and ALLOWED_HOSTS pass the Host check", async () => {
+  await withServer({ token: "" }, async ({ port }) => {
+    const allowed = ["127.0.0.1", "127.0.0.2", "localhost", "LOCALHOST", "localhost.", "[::1]"];
+    const refused = ["attacker.example", "127.0.0.1.attacker.example", "localhost.attacker.example",
+      "0.0.0.0", "192.168.1.10", "x", "127.0.0.1@attacker.example", "[::1]x"];
+    for (const host of allowed) {
+      for (const pathname of ["/", "/api/health", "/api/items"]) {
+        const out = await rawRequest(port, `GET ${pathname} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n`);
+        assert.equal(statusOf(out), 200, `${host} ${pathname}`);
+      }
+    }
+    for (const host of refused) {
+      for (const pathname of ["/", "/api/health", "/api/items"]) {
+        const out = await rawRequest(port, `GET ${pathname} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n`);
+        assert.equal(statusOf(out), 403, `${host} ${pathname}`);
+      }
+    }
+    // Missing Host (HTTP/1.0) is refused too.
+    const noHost = await rawRequest(port, "GET /api/items HTTP/1.0\r\n\r\n");
+    assert.equal(statusOf(noHost.replace(/^HTTP\/1\.0/, "HTTP/1.1")), 403);
+  });
+
+  await withServer({ hosts: ["127.0.0.1", "100.64.0.7"], allowedHosts: ["mac.tail1234.ts.net"] }, async ({ port }) => {
+    for (const host of ["100.64.0.7", "mac.tail1234.ts.net", "MAC.tail1234.ts.net"]) {
+      const out = await rawRequest(port, `GET /api/health HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n`);
+      assert.equal(statusOf(out), 200, host);
+    }
+    const other = await rawRequest(port, `GET /api/health HTTP/1.1\r\nHost: other.tail1234.ts.net:${port}\r\nConnection: close\r\n\r\n`);
+    assert.equal(statusOf(other), 403);
+  });
 });
 
-// Pin: checkToken returns before calling timingSafeEqual when the lengths
-// differ, so response time depends on whether the guessed length is right.
-// Prerequisite: network reach to the port (same LAN or tailnet); requests are
-// rate limited to 60 a minute, and only the token's length leaks.
+test("a wildcard listener accepts this machine's interface addresses, not arbitrary IPs or names", () => {
+  const { isAllowedHost } = require("../server");
+  const cfg = { hosts: ["0.0.0.0"], allowedHosts: [] };
+  const own = Object.values(os.networkInterfaces()).flat().filter(Boolean)
+    .map((entry) => entry.address)
+    .find((address) => net.isIPv4(address) && !address.startsWith("127."));
+  if (own) assert.equal(isAllowedHost({ headers: { host: `${own}:8765` } }, cfg), true, own);
+  assert.equal(isAllowedHost({ headers: { host: "127.0.0.1:8765" } }, cfg), true);
+  assert.equal(isAllowedHost({ headers: { host: "203.0.113.250:8765" } }, cfg), false);
+  assert.equal(isAllowedHost({ headers: { host: "attacker.example:8765" } }, cfg), false);
+});
+
+test("writes carrying a foreign or opaque Origin are refused; same-origin and Origin-less writes pass", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const post = (headers) => request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain", ...headers },
+      body: "origin check",
+    });
+    for (const origin of [
+      "https://attacker.example",
+      "null",
+      `http://127.0.0.1:${port + 1}`,
+      `https://localhost:${port}`.replace("https", "ftp"),
+      `http://localhost:${port}`,
+      "not a url",
+    ]) {
+      const res = await post({ origin });
+      assert.equal(res.status, 403, origin);
+      assert.deepEqual(JSON.parse(res.body), { error: "origin_not_allowed" });
+    }
+    assert.deepEqual(dataFiles(inbox), []);
+
+    assert.equal((await post({ origin: `http://127.0.0.1:${port}` })).status, 200);
+    assert.equal((await post({})).status, 200);
+    // Upload goes through the same check.
+    const { body, contentType } = multipart([{ name: "file", filename: "o.txt", data: "o" }]);
+    const crossUpload = await request(port, {
+      method: "POST",
+      pathname: "/api/upload",
+      headers: { ...auth(), origin: "https://attacker.example", "content-type": contentType },
+      body,
+    });
+    assert.equal(crossUpload.status, 403);
+    // Reads are not origin-checked (a cross-origin page cannot read the
+    // response without CORS headers, which are never sent).
+    const read = await request(port, { pathname: "/api/items", headers: { ...auth(), origin: "https://attacker.example" } });
+    assert.equal(read.status, 200);
+    assert.equal(dataFiles(inbox).length, 2);
+  });
+});
+
+test("behind a proxy that rewrites Host, writes from an ALLOWED_HOSTS origin pass", async () => {
+  // The proxy forwards to 127.0.0.1:<port>, so Host is the loopback address
+  // while the browser's Origin keeps the outside name.
+  const proxied = (port, origin) => request(port, {
+    method: "POST",
+    pathname: "/api/text",
+    headers: { ...auth(), "content-type": "text/plain", origin },
+    body: "via proxy",
+  });
+  await withServer({ allowedHosts: ["mac.tail1234.ts.net"] }, async ({ port, inbox }) => {
+    for (const origin of ["https://mac.tail1234.ts.net", "https://MAC.tail1234.ts.net", "http://mac.tail1234.ts.net:8443"]) {
+      const res = await proxied(port, origin);
+      assert.equal(res.status, 200, origin);
+    }
+    for (const origin of ["https://other.tail1234.ts.net", "https://mac.tail1234.ts.net.attacker.example", "null"]) {
+      const res = await proxied(port, origin);
+      assert.equal(res.status, 403, origin);
+    }
+    assert.equal(dataFiles(inbox).length, 3);
+  });
+  // Without the name in ALLOWED_HOSTS the same write is refused.
+  await withServer({}, async ({ port }) => {
+    assert.equal((await proxied(port, "https://mac.tail1234.ts.net")).status, 403);
+  });
+});
+
+test("ALLOWED_HOSTS is parsed, normalised and validated", () => {
+  assert.deepEqual(loadConfig({ ALLOWED_HOSTS: " Mac.local , mac.tail1234.ts.net.,,[fd7a::1] " }).allowedHosts,
+    ["mac.local", "mac.tail1234.ts.net", "fd7a::1"]);
+  assert.deepEqual(loadConfig({}).allowedHosts, []);
+  for (const bad of ["mac.local/x", "a b", "http://mac.local"]) {
+    assert.throws(() => validateConfig(loadConfig({ ALLOWED_HOSTS: bad, INBOX: "/nonexistent" })), /ALLOWED_HOSTS/, bad);
+  }
+  // A value with a port loads but could never match, so startup refuses it
+  // and says to list host names only. Bare IPv6 addresses still pass.
+  for (const withPort of ["mac.local:8765", "Mac.local:8765", "100.64.0.7:8765", "[fd7a::1]:8765", "mac.local,mac.tail1234.ts.net:443"]) {
+    assert.throws(() => validateConfig(loadConfig({ ALLOWED_HOSTS: withPort, INBOX: "/nonexistent" })),
+      /ALLOWED_HOSTS.*port.*host names only/, withPort);
+  }
+  for (const ok of ["fd7a::1", "[fd7a:115c:a1e0::1]", "::1", "mac.local,100.64.0.7"]) {
+    assert.doesNotThrow(() => validateConfig(loadConfig({ ALLOWED_HOSTS: ok, INBOX: "/nonexistent" })), ok);
+  }
+});
+
+// Fixed (was pinned in #1): checkToken returned before its constant-time
+// compare when the lengths differed, so response time depended on whether
+// the guessed length was right. Both sides are now hashed to the same
+// length before comparing. The test asserts behaviour, not the mechanism.
+test("wrong tokens of any length are refused without throwing", () => {
+  const check = (provided) => checkToken({ headers: { authorization: `Bearer ${provided}` } }, TEST_TOKEN);
+  const sameLength = "y".repeat(TEST_TOKEN.length);
+  for (const provided of ["x", "y".repeat(TEST_TOKEN.length - 1), sameLength, TEST_TOKEN.slice(0, -1) + "X",
+    TEST_TOKEN + "0", "z".repeat(4096), "长".repeat(TEST_TOKEN.length)]) {
+    assert.doesNotThrow(() => check(provided), provided.slice(0, 20));
+    assert.equal(check(provided), false, provided.slice(0, 20));
+  }
+  assert.equal(check(TEST_TOKEN), true);
+});
+
+// Guards the mechanism itself: the behaviour test above also passes with the
+// old early return, so this one checks that a constant-time compare runs
+// exactly once whatever length was guessed.
 function timingSafeEqualCalls(provided) {
   let calls = 0;
   const original = crypto.timingSafeEqual;
@@ -407,29 +578,22 @@ function timingSafeEqualCalls(provided) {
   }
 }
 
-test("token comparison does constant-time work whatever the provided length", { todo: "pinned bug: early return on length mismatch" }, () => {
-  const { ok, calls } = timingSafeEqualCalls("x");
-  assert.equal(ok, false);
-  assert.equal(calls, 1, "a constant-time compare should run even when lengths differ");
+test("token comparison does constant-time work whatever the provided length", () => {
+  assert.deepEqual(timingSafeEqualCalls("x"), { ok: false, calls: 1 }, "shorter token");
+  assert.deepEqual(timingSafeEqualCalls(TEST_TOKEN + "0"), { ok: false, calls: 1 }, "longer token");
+  assert.deepEqual(timingSafeEqualCalls("y".repeat(TEST_TOKEN.length)), { ok: false, calls: 1 }, "same length");
+  assert.deepEqual(timingSafeEqualCalls(TEST_TOKEN), { ok: true, calls: 1 }, "right token");
 });
 
-test("current behaviour (pinned bug): length mismatch returns before the constant-time compare", () => {
-  const shorter = timingSafeEqualCalls("x");
-  assert.deepEqual(shorter, { ok: false, calls: 0 });
-  const sameLength = timingSafeEqualCalls("y".repeat(TEST_TOKEN.length));
-  assert.deepEqual(sameLength, { ok: false, calls: 1 });
-});
-
-// Pin: an unauthenticated request that declares a large body gets its 401 at
-// once, but the connection stays open for as long as the client keeps
-// trickling body bytes, because requestTimeout is 0 and nothing closes the
-// socket after the rejection. Many such sockets can exhaust file descriptors.
-// Prerequisite: network reach to the port (same LAN or tailnet). No token.
+// Fixed (was pinned in #1): an unauthenticated request that declared a large
+// body got its 401 at once, but the connection stayed open for as long as
+// the client kept trickling body bytes, because requestTimeout is 0 and
+// nothing closed the socket after the rejection.
 function unauthHeldOpen(port, holdMs) {
   return new Promise((resolve, reject) => {
     const socket = net.connect(port, "127.0.0.1", () => {
       socket.write(
-        "POST /api/upload HTTP/1.1\r\nHost: x\r\n" +
+        "POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\n" +
         "Content-Type: multipart/form-data; boundary=b\r\nContent-Length: 900000\r\n\r\nabc",
       );
     });
@@ -449,20 +613,21 @@ function unauthHeldOpen(port, holdMs) {
   });
 }
 
-test("a rejected unauthenticated upload does not keep its connection", { todo: "pinned bug: socket kept open after 401 with unread body" }, async () => {
+test("a rejected unauthenticated upload does not keep its connection", async () => {
   await withServer({}, async ({ port }) => {
-    const { status, stillOpen } = await unauthHeldOpen(port, 1500);
+    const { status, stillOpen, response } = await unauthHeldOpen(port, 1500);
     assert.equal(status, 401);
+    assert.match(response, /connection: close/i);
     assert.equal(stillOpen, false, "server should close the socket after rejecting");
   });
 });
 
-test("current behaviour (pinned bug): unauthenticated client keeps the socket open after 401", async () => {
-  await withServer({}, async ({ port }) => {
-    const { status, stillOpen, response } = await unauthHeldOpen(port, 1500);
-    assert.equal(status, 401);
-    assert.doesNotMatch(response, /connection: close/i);
-    assert.equal(stillOpen, true);
+test("rate-limited requests also close their connection", async () => {
+  await withServer({ rateMax: 1 }, async ({ port }) => {
+    await request(port, { pathname: "/api/items", headers: auth() });
+    const limited = await request(port, { pathname: "/api/items", headers: auth() });
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.connection, "close");
   });
 });
 
@@ -627,6 +792,7 @@ test("uploads and text over the limit get 413 and write nothing", async () => {
         res.on("end", () => resolve(res.statusCode));
       });
       req.on("error", (err) => (err.code === "ECONNRESET" || err.code === "EPIPE" ? resolve("reset") : reject(err)));
+      req.setTimeout(5_000, () => req.destroy(new Error("no answer to the oversized chunked upload")));
       for (let i = 0; i < body.length; i += 8192) req.write(body.subarray(i, i + 8192));
       req.end();
     });
@@ -663,7 +829,7 @@ test("an upload cut off mid-body leaves no file and the server keeps serving", a
     const cut = body.subarray(0, body.length - 500);
     await rawRequest(port, Buffer.concat([
       Buffer.from(
-        `POST /api/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n` +
+        `POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n` +
         `Content-Type: ${contentType}\r\nContent-Length: ${body.length}\r\n\r\n`,
         "latin1",
       ),
@@ -684,7 +850,7 @@ test("Content-Length shorter than the body never yields a truncated file", async
     for (const shortBy of [1, 10, 50, body.length - 20]) {
       const out = await rawRequest(port, Buffer.concat([
         Buffer.from(
-          `POST /api/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n` +
+          `POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n` +
           `Content-Type: ${contentType}\r\nContent-Length: ${body.length - shortBy}\r\n\r\n`,
           "latin1",
         ),
@@ -703,17 +869,20 @@ test("malformed multipart input is answered without crashing", async () => {
     const cases = [
       ["no boundary", "multipart/form-data", "anything", 400],
       ["empty boundary", "multipart/form-data; boundary=", "anything", 400],
-      ["boundary not in body", "multipart/form-data; boundary=zzz", "no delimiters here", 200],
-      ["only closing delimiter", "multipart/form-data; boundary=b", "--b--\r\n", 200],
+      // Nothing stored means no 200: each of these parses to zero files.
+      ["boundary not in body", "multipart/form-data; boundary=zzz", "no delimiters here", 400],
+      ["only closing delimiter", "multipart/form-data; boundary=b", "--b--\r\n", 400],
       ["LF-only line endings", "multipart/form-data; boundary=b",
-        "--b\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\n\nx\n--b--\n", 200],
-      ["part without headers", "multipart/form-data; boundary=b", "--b\r\n\r\nx\r\n--b--\r\n", 200],
+        "--b\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\n\nx\n--b--\n", 400],
+      ["part without headers", "multipart/form-data; boundary=b", "--b\r\n\r\nx\r\n--b--\r\n", 400],
       ["no closing delimiter", "multipart/form-data; boundary=b",
-        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx", 200],
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx", 400],
+      ["only an empty file", "multipart/form-data; boundary=b",
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"e.txt\"\r\n\r\n\r\n--b--\r\n", 400],
       ["quoted boundary", "multipart/form-data; boundary=\"q q\"",
         "--q q\r\nContent-Disposition: form-data; name=\"file\"; filename=\"q.txt\"\r\n\r\nq\r\n--q q--\r\n", 200],
       ["not multipart at all", "application/json", "{\"a\":1}", 400],
-      ["binary junk", "multipart/form-data; boundary=b", Buffer.from([0, 255, 13, 10, 45, 45, 98, 0, 1, 2]), 200],
+      ["binary junk", "multipart/form-data; boundary=b", Buffer.from([0, 255, 13, 10, 45, 45, 98, 0, 1, 2]), 400],
     ];
     for (const [label, contentType, body, expected] of cases) {
       const res = await request(port, {
@@ -724,6 +893,9 @@ test("malformed multipart input is answered without crashing", async () => {
       });
       assert.equal(res.status, expected, label);
       assert.notEqual(res.status, 500, label);
+      if (expected === 400 && label !== "not multipart at all" && !label.includes("boundary")) {
+        assert.deepEqual(JSON.parse(res.body), { error: "no_files" }, label);
+      }
     }
     // Only the well-formed quoted-boundary case stores a file. The part with
     // no closing delimiter is dropped as incomplete.
@@ -742,12 +914,38 @@ test("many files in one request are all stored under distinct names", async () =
     assert.equal(saved.length, 300);
     assert.equal(new Set(saved.map((item) => item.name)).size, 300);
     assert.equal(dataFiles(inbox).length, 300);
-    // Empty parts are skipped rather than stored as zero-byte files.
-    const withEmpty = await upload(port, [
+  });
+});
+
+// Empty files mixed with normal ones used to vanish silently: the response said
+// 200 with one fewer item and nothing named the missing file. They are now
+// listed in failed with code empty_file, and nothing zero-byte is written.
+test("an empty file sent with normal files is reported in failed as empty_file", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const res = await upload(port, [
       { name: "file", filename: "empty.txt", data: "" },
       { name: "file", filename: "full.txt", data: "x" },
+      { name: "file", filename: "also-empty.bin", data: "" },
     ]);
-    assert.equal(JSON.parse(withEmpty.body).saved.length, 1);
+    assert.equal(res.status, 207);
+    const body = JSON.parse(res.body);
+    assert.equal(body.error, "partial_failure");
+    assert.deepEqual(body.saved.map((item) => item.name.replace(/^.*_/, "")), ["full.txt"]);
+    assert.deepEqual(body.failed, [
+      { name: "empty.txt", error: "empty_file", code: "empty_file" },
+      { name: "also-empty.bin", error: "empty_file", code: "empty_file" },
+    ]);
+    assert.deepEqual(dataFiles(inbox), body.saved.map((item) => item.name));
+    assert.equal(fs.readdirSync(path.join(inbox, ".meta")).length, 1);
+
+    // Only empty files: still 400 no_files, nothing written.
+    const onlyEmpty = await upload(port, [
+      { name: "file", filename: "a.txt", data: "" },
+      { name: "file", filename: "b.txt", data: "" },
+    ]);
+    assert.equal(onlyEmpty.status, 400);
+    assert.deepEqual(JSON.parse(onlyEmpty.body), { error: "no_files" });
+    assert.equal(dataFiles(inbox).length, 1);
   });
 });
 
@@ -767,7 +965,6 @@ test("text endpoint: empty, whitespace, invalid JSON, form and oversized inputs"
       ["application/json", "{}"],
       ["application/json", "{\"text\":\"   \"}"],
       ["application/json", "{\"text\":null}"],
-      ["application/json", "{\"text\":0}"],
       ["application/json", "null"],
       ["application/x-www-form-urlencoded", "other=1"],
       ["application/x-www-form-urlencoded", "text="],
@@ -814,71 +1011,233 @@ test("text up to the 5 MB cap is accepted and stored whole", async () => {
   });
 });
 
-// Pin: /api/text stringifies whatever JSON value sits under "text", so an
-// object is stored as the literal "[object Object]" and an array is joined
-// with commas, instead of being refused.
-// Prerequisite: a valid token (the owner's own client or script sending
-// malformed JSON). Data-quality bug, not a security hole.
-async function nonStringTextProbe() {
-  return withServer({}, async ({ port, inbox }) => {
-    const results = [];
-    for (const value of [{ a: 1 }, ["a", "b"], true]) {
+// Fixed (was pinned in #1): /api/text stringified whatever JSON value sat
+// under "text", so an object was stored as the literal "[object Object]"
+// and an array was joined with commas, instead of being refused.
+test("non-string JSON text is refused and nothing is stored", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    for (const value of [{ a: 1 }, ["a", "b"], true, false, 0, 42]) {
       const res = await request(port, {
         method: "POST",
         pathname: "/api/text",
         headers: { ...auth(), "content-type": "application/json" },
         body: JSON.stringify({ text: value }),
       });
-      const name = res.status === 200 ? JSON.parse(res.body).saved[0].name : null;
-      results.push({ status: res.status, stored: name ? fs.readFileSync(path.join(inbox, name), "utf8") : null });
+      assert.equal(res.status, 400, JSON.stringify(value));
+      assert.deepEqual(JSON.parse(res.body), { error: "text_must_be_string" });
     }
-    return results;
+    assert.deepEqual(dataFiles(inbox), []);
+    // A string still works, and a missing or null text stays "empty_text".
+    const ok = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ text: "plain string" }),
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(fs.readFileSync(path.join(inbox, JSON.parse(ok.body).saved[0].name), "utf8"), "plain string");
   });
+});
+
+// Fixed (was pinned in #1): files were written one by one; if a later write
+// failed the response was 500 server_error while the files already written
+// stayed in the inbox without the client knowing, so a retry duplicated
+// them. /api/text had the same shape (its .txt stayed when the .meta write
+// failed). Now nothing already saved is deleted, the failing item leaves no
+// half-written piece, and the response lists what was saved and what failed.
+
+// Makes the nth data-file write (a write outside .meta) fail with ENOSPC
+// after writing a few bytes, the way a full disk does.
+async function withFailingDataWrite(nth, fn) {
+  const original = fs.writeFileSync;
+  let dataWrites = 0;
+  fs.writeFileSync = function patched(file, data, options) {
+    if (typeof file === "string" && !file.includes(`${path.sep}.meta${path.sep}`)) {
+      dataWrites += 1;
+      if (dataWrites === nth) {
+        original.call(fs, file, Buffer.from(data).subarray(0, 2), options);
+        throw Object.assign(new Error(`ENOSPC: no space left on device, write '${file}'`), { code: "ENOSPC" });
+      }
+    }
+    return original.call(fs, file, data, options);
+  };
+  try {
+    return await fn();
+  } finally {
+    fs.writeFileSync = original;
+  }
 }
 
-test("non-string JSON text is refused", { todo: "pinned bug: objects stored as [object Object]" }, async () => {
-  const results = await nonStringTextProbe();
-  for (const result of results) assert.equal(result.status, 400, JSON.stringify(result));
+test("a batch with one failed file keeps the saved ones and reports both", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const res = await withFailingDataWrite(2, () => upload(port, [
+      { name: "file", filename: "one.txt", data: "1111" },
+      { name: "file", filename: "two.txt", data: "2222" },
+      { name: "file", filename: "three.txt", data: "3333" },
+    ]));
+    assert.equal(res.status, 207);
+    const body = JSON.parse(res.body);
+    assert.equal(body.ok, false);
+    assert.equal(body.error, "partial_failure");
+    assert.deepEqual(body.saved.map((item) => item.name.replace(/^.*_/, "")), ["one.txt", "three.txt"]);
+    assert.deepEqual(body.failed, [{ name: "two.txt", error: "write_failed", code: "ENOSPC" }]);
+    // Saved files are whole and keep their metadata; the failed one left no partial file.
+    const files = dataFiles(inbox).sort();
+    assert.deepEqual(files, body.saved.map((item) => item.name).sort());
+    for (const item of body.saved) {
+      assert.equal(fs.readFileSync(path.join(inbox, item.name), "utf8").length, 4);
+      assert.ok(fs.existsSync(path.join(inbox, ".meta", `${item.name}.json`)));
+    }
+    assert.equal(fs.readdirSync(path.join(inbox, ".meta")).length, 2);
+    assert.equal(res.body.includes(inbox), false, "failure reasons must not carry paths");
+  });
 });
 
-test("current behaviour (pinned bug): non-string JSON text is stringified and stored", async () => {
-  const results = await nonStringTextProbe();
-  assert.deepEqual(results, [
-    { status: 200, stored: "[object Object]" },
-    { status: 200, stored: "a,b" },
-    { status: 200, stored: "true" },
-  ]);
-});
-
-// Pin: files are written one by one; if a later write fails (disk full,
-// .meta removed, permissions) the response is 500 server_error, but the data
-// files already written stay in the inbox without the client knowing, so a
-// retry duplicates them. Reproduced here by removing .meta before the upload.
-// Prerequisite: a valid token plus a write failure on the Mac (disk full,
-// inbox tidied while running). Not attacker-triggerable without the token.
-async function partialBatchProbe() {
-  return withServer({}, async ({ port, inbox }) => {
+test("a batch where every file fails is not a 200 and leaves nothing behind", async () => {
+  await withServer({}, async ({ port, inbox }) => {
     fs.rmSync(path.join(inbox, ".meta"), { recursive: true, force: true });
     const res = await upload(port, [
       { name: "file", filename: "one.txt", data: "1" },
       { name: "file", filename: "two.txt", data: "2" },
     ]);
-    return { status: res.status, body: JSON.parse(res.body), files: dataFiles(inbox) };
+    assert.equal(res.status, 500);
+    assert.deepEqual(JSON.parse(res.body), {
+      ok: false,
+      error: "server_error",
+      saved: [],
+      failed: [
+        { name: "one.txt", error: "write_failed", code: "ENOENT" },
+        { name: "two.txt", error: "write_failed", code: "ENOENT" },
+      ],
+    });
+    assert.deepEqual(dataFiles(inbox), [], "no data file without its metadata");
   });
-}
-
-test("a failed upload batch leaves no files behind", { todo: "pinned bug: earlier files kept after a 500" }, async () => {
-  const { status, files } = await partialBatchProbe();
-  assert.equal(status, 500);
-  assert.deepEqual(files, [], "an error response should not leave stored files");
 });
 
-test("current behaviour (pinned bug): failed batch reports 500 but keeps the first file", async () => {
-  const { status, body, files } = await partialBatchProbe();
-  assert.equal(status, 500);
-  assert.deepEqual(body, { error: "server_error" });
-  assert.equal(files.length, 1);
-  assert.match(files[0], /_one\.txt$/);
+test("text endpoint reports a failed write the same way and leaves no orphan .txt", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    fs.rmSync(path.join(inbox, ".meta"), { recursive: true, force: true });
+    const res = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain" },
+      body: "hello",
+    });
+    assert.equal(res.status, 500);
+    assert.deepEqual(JSON.parse(res.body), {
+      ok: false,
+      error: "server_error",
+      saved: [],
+      failed: [{ name: "text", error: "write_failed", code: "ENOENT" }],
+    });
+    assert.deepEqual(dataFiles(inbox), []);
+  });
+  await withServer({}, async ({ port }) => {
+    const ok = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain" },
+      body: "hello",
+    });
+    assert.equal(ok.status, 200);
+    const body = JSON.parse(ok.body);
+    assert.equal(body.ok, true);
+    assert.deepEqual(body.failed, []);
+    assert.equal(body.saved.length, 1);
+  });
+});
+
+test("failed writes log the stored file name and error code, never the inbox path", async () => {
+  await withServer({}, async ({ port, inbox, logger }) => {
+    const res = await withFailingDataWrite(2, () => upload(port, [
+      { name: "file", filename: "one.txt", data: "1111" },
+      { name: "file", filename: "two.txt", data: "2222" },
+    ]));
+    assert.equal(res.status, 207);
+    const failures = logger.lines.filter((line) => line.includes("write failed"));
+    assert.equal(failures.length, 1, logger.lines.join("\n"));
+    assert.match(failures[0], /write failed: [0-9TZ-]+_upload_[0-9a-f]{8}_two\.txt ENOSPC$/);
+    assert.equal(failures[0].includes(inbox), false);
+    assert.equal(failures[0].includes(path.sep + "two.txt"), false);
+  });
+  await withServer({}, async ({ port, inbox, logger }) => {
+    fs.rmSync(path.join(inbox, ".meta"), { recursive: true, force: true });
+    const res = await request(port, {
+      method: "POST",
+      pathname: "/api/text",
+      headers: { ...auth(), "content-type": "text/plain" },
+      body: "hello",
+    });
+    assert.equal(res.status, 500);
+    const failures = logger.lines.filter((line) => line.includes("write failed"));
+    assert.equal(failures.length, 1, logger.lines.join("\n"));
+    assert.match(failures[0], /write failed: [0-9TZ-]+_text_[0-9a-f]{8}\.txt ENOENT$/);
+    assert.equal(failures[0].includes(inbox), false);
+  });
+});
+
+// Runs the page's own response handling (ERROR_TEXT .. responseData, cut out
+// of the served page) against real server answers, so the wording is checked
+// against what the Mac actually reported rather than by string search.
+function pageResponseHandling(page) {
+  const start = page.indexOf("const ERROR_TEXT = {");
+  const end = page.indexOf("async function connect()");
+  assert.ok(start > 0 && end > start, "page script layout changed");
+  const sandbox = {};
+  vm.runInNewContext(`${page.slice(start, end)}\nthis.responseData = responseData;`, sandbox);
+  return async (res) => {
+    try {
+      return { data: await sandbox.responseData({
+        ok: res.status >= 200 && res.status < 300,
+        status: res.status,
+        statusText: "",
+        text: async () => res.body,
+      }) };
+    } catch (err) {
+      return { message: err.message };
+    }
+  };
+}
+
+test("the phone page words failures from the response's saved and failed lists", async () => {
+  await withServer({}, async ({ port, inbox }) => {
+    const page = (await request(port, { pathname: "/" })).body;
+    const handle = pageResponseHandling(page);
+
+    // 207: some saved. Not thrown; uploadForm logs saved and failed.
+    const partial = await handle(await withFailingDataWrite(2, () => upload(port, [
+      { name: "file", filename: "one.txt", data: "1" },
+      { name: "file", filename: "two.txt", data: "2" },
+      { name: "file", filename: "empty.txt", data: "" },
+    ])));
+    assert.equal(partial.data.saved.length, 1);
+    assert.match(page, /if \(failed\) log\("部分文件没存上：" \+ failed/);
+    // uploadForm no longer has a branch for a 2xx with nothing saved.
+    assert.equal(page.includes("没有文件存上"), false);
+
+    // 500 with every write failed: says nothing was saved and names each file.
+    fs.rmSync(path.join(inbox, ".meta"), { recursive: true, force: true });
+    const allFailed = await handle(await upload(port, [
+      { name: "file", filename: "a.txt", data: "1" },
+      { name: "file", filename: "b.txt", data: "" },
+    ]));
+    assert.equal(allFailed.message, "一个都没存上；没存上 2 个：a.txt（ENOENT）, b.txt（空文件） (HTTP 500)");
+
+    // A 500 that carries saved items is reported as such, not as "nothing saved".
+    const mixed = await handle({ status: 500, body: JSON.stringify({
+      ok: false, error: "server_error", saved: [{ name: "x_one.txt" }], failed: [{ name: "two.txt", code: "EIO" }],
+    }) });
+    assert.equal(mixed.message, "已存上 1 个：x_one.txt；没存上 1 个：two.txt（EIO） (HTTP 500)");
+
+    // A server_error without lists does not claim anything about storage.
+    const bare = await handle({ status: 500, body: JSON.stringify({ error: "server_error" }) });
+    assert.equal(bare.message, "Mac 上处理出错，没有返回存储结果 (HTTP 500)");
+    assert.equal(/什么都没存上/.test(page), false);
+
+    fs.mkdirSync(path.join(inbox, ".meta"));
+    const noFiles = await handle(await upload(port, [{ name: "file", filename: "z.txt", data: "" }]));
+    assert.equal(noFiles.message, "没有文件被保存（可能选了空文件） (HTTP 400)");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -945,7 +1304,7 @@ test("error bodies and access logs never contain the token, inbox path or home d
     // A server_error caused by a filesystem failure (inbox removed).
     fs.rmSync(inbox, { recursive: true, force: true });
     collect(await request(port, { method: "POST", pathname: "/api/text", headers: auth(), body: "x" }));
-    const raw = await rawRequest(port, `GET // HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n`);
+    const raw = await rawRequest(port, `GET // HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n`);
     bodies.push(raw);
 
     const secrets = [TEST_TOKEN, inbox, os.homedir()].filter((value) => value && value !== "/");
@@ -976,31 +1335,25 @@ test("the app shell sends its hardening headers", async () => {
   });
 });
 
-// Pin: a request-target that WHATWG URL cannot parse ("//", "//host:bad/...",
-// "http://[::1") makes `new URL` throw inside the handler, which answers
-// 500 server_error. The process survives (the catch works), but a client
-// error is reported as a server error and logged as "handler error".
-// Prerequisite: network reach to the port. No token; harmless beyond noise.
-async function malformedTargetProbe() {
-  return withServer({}, async ({ port, logger }) => {
-    const statuses = [];
-    for (const target of ["//", "//x:bad/api/items", "http://[::1"]) {
-      const out = await rawRequest(port, `GET ${target} HTTP/1.1\r\nHost: x\r\n\r\n`);
-      statuses.push(statusOf(out));
+// Fixed (was pinned in #1): a request-target that WHATWG URL cannot parse
+// ("//", "//host:bad/...", "http://[::1") made `new URL` throw inside the
+// handler, which answered 500 server_error and logged a "handler error".
+test("unparseable request targets get 400 and are not logged as server errors", async () => {
+  await withServer({}, async ({ port, logger }) => {
+    for (const target of ["//", "//x:bad/api/items", "http://[::1", `//x:bad/api/items?token=${TEST_TOKEN}`]) {
+      const out = await rawRequest(port, `GET ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`);
+      assert.equal(statusOf(out), 400, target);
+      assert.match(out, /"error":"bad_request"/);
+      assert.doesNotMatch(out, /server_error|at |Error:/);
     }
     const health = await request(port, { pathname: "/api/health" });
-    return { statuses, health: health.status, errors: logger.lines.filter((line) => line.includes("handler error")).length };
+    assert.equal(health.status, 200);
+    assert.equal(logger.lines.filter((line) => line.includes("handler error")).length, 0);
+    const notes = logger.lines.filter((line) => line.includes("unparseable request target"));
+    assert.equal(notes.length, 4);
+    for (const line of logger.lines) {
+      assert.equal(line.includes(TEST_TOKEN), false, line);
+      assert.equal(line.includes("\n    at "), false, "no stack trace in the log");
+    }
   });
-}
-
-test("unparseable request targets get 400", { todo: "pinned bug: answered with 500" }, async () => {
-  const { statuses } = await malformedTargetProbe();
-  assert.deepEqual(statuses, [400, 400, 400]);
-});
-
-test("current behaviour (pinned bug): unparseable request targets get 500, server survives", async () => {
-  const { statuses, health, errors } = await malformedTargetProbe();
-  assert.deepEqual(statuses, [500, 500, 500]);
-  assert.equal(health, 200);
-  assert.equal(errors, 3);
 });

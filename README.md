@@ -37,7 +37,10 @@ Pick Phone Drop when the phone is not an Apple device or not yours to install ap
 - The former `x-bridge-token` header is no longer accepted.
 - If any listen address is not loopback, startup is refused unless a Bearer-safe token of at least 32 characters is supplied through `BRIDGE_TOKEN` or `BRIDGE_TOKEN_FILE`. There is no tracked or predictable default token.
 - The browser asks the user for the token and keeps it in the page's `localStorage`, so it persists across tabs and restarts until cleared with the page's "Forget Token" button. A link with `?token=...` appended can be opened directly — the value is saved immediately and then stripped from the address bar. The server's access log records only the request path, never the query string.
-- `X-Forwarded-For` is ignored by default. Set `TRUST_PROXY=true` only behind a trusted reverse proxy that either overwrites the header with its verified client address or appends the directly observed client address. The rate limiter uses the rightmost valid address, so standard append behavior cannot be bypassed with a spoofed leftmost value. A proxy that passes the client header through unchanged is unsafe and must not use this option.
+- Every request must arrive under a host name the service expects: a loopback spelling (`127.x.x.x`, `localhost`, `[::1]`), one of the `HOSTS` listen addresses, or a name listed in `ALLOWED_HOSTS`. With a wildcard listener (`0.0.0.0` or `::`) this Mac's own interface addresses are accepted as well. Anything else gets `403 host_not_allowed`. This blocks DNS-rebinding pages, which reach the service under their own name. If you open the page by a name such as a MagicDNS name (`mac.tailnet.ts.net`) or `Mac.local`, add that name to `ALLOWED_HOSTS`.
+- A write request (`POST` and other non-read methods) that carries an `Origin` header other than the service's own origin gets `403 origin_not_allowed`, so another website cannot submit a form or `fetch` into the inbox. Requests without an `Origin` header (curl, scripts) are not affected. Both checks apply with or without a token.
+- **No-token mode is for trying the service on this Mac only.** Without a token, every `/api/*` route is open to anything on this Mac that can reach the port, including other local programs and users. The Host and Origin checks stop ordinary web pages, but do not browse untrusted websites while the service is running without a token, and set a token before using it for real.
+- `X-Forwarded-For` is ignored by default. Set `TRUST_PROXY=true` only behind a trusted reverse proxy that either overwrites the header with its verified client address or appends the directly observed client address. The rate limiter uses the rightmost valid address, so standard append behavior cannot be bypassed with a spoofed leftmost value. A proxy that passes the client header through unchanged is unsafe and must not use this option. Behind any reverse proxy (for example `tailscale serve`), the proxy should preserve the original `Host` header; then add the outside name you open the page with to `ALLOWED_HOSTS`. If the proxy rewrites `Host` to this service's own address (`127.0.0.1:8765`), the page still loads, but writes are refused with `origin_not_allowed` until the outside name is in `ALLOWED_HOSTS`, because the browser's `Origin` keeps that name.
 
 Tailscale and the Bearer token cover different boundaries: Tailscale controls which devices can reach the HTTP service, while the token controls which requests can read inbox metadata or deliver content. Do not expose this server directly to the public internet. A direct LAN connection is plain HTTP, so use only a trusted LAN or a Tailscale route.
 
@@ -49,7 +52,7 @@ Tailscale and the Bearer token cover different boundaries: Tailscale controls wh
 
 ## Local loopback run
 
-Loopback-only mode may run without a token:
+Loopback-only mode may run without a token. This mode is for trying the service on this Mac only: do not browse untrusted web pages while it runs, and set a token before real use (see the security model above).
 
 ```sh
 npm start
@@ -93,6 +96,12 @@ BRIDGE_LISTEN_HOSTS=<your Tailscale or LAN address> npm run launchd:install
 
 `BRIDGE_LISTEN_HOSTS` is required; the installer stops with a hint if it is missing, so the service never listens on every interface by accident. Pass `0.0.0.0` explicitly if that is what you want. For non-interactive use, pass `BRIDGE_TOKEN` from a local secret store in the process environment. Optionally set `BRIDGE_INBOX` or `BRIDGE_NODE_BIN` to override the inbox or the Node executable; path overrides must be absolute. The tracked plist is a portable template; the installer renders all home, repository, executable, and log paths for the current machine. It never prints the token or places it in a process argument.
 
+If you open the page by a name rather than an IP address (a `.local` name, a Tailscale MagicDNS name, or through `tailscale serve`), also pass that name at install time so the installer writes it into the LaunchAgent as `ALLOWED_HOSTS`; without it those requests get `403 host_not_allowed`. If you open the page by the IP address in `BRIDGE_LISTEN_HOSTS`, you don't need this.
+
+```sh
+BRIDGE_LISTEN_HOSTS=<address> BRIDGE_ALLOWED_HOSTS=mac.tailnet.ts.net,Mac.local npm run launchd:install
+```
+
 ## Configuration
 
 - `HOSTS`: comma-separated listen addresses; defaults to `127.0.0.1`.
@@ -101,6 +110,7 @@ BRIDGE_LISTEN_HOSTS=<your Tailscale or LAN address> npm run launchd:install
 - `BRIDGE_TOKEN`: direct token input; at least 32 characters when any `HOSTS` entry is non-loopback.
 - `BRIDGE_TOKEN_FILE`: preferred launchd token source; must be a user-owned regular file with mode `600`.
 - `MAX_BODY`: upload limit in bytes; defaults to 200 MiB.
+- `ALLOWED_HOSTS`: optional comma-separated extra host names (no port) the page may be opened under, for example a MagicDNS name or `Mac.local`. Loopback spellings and the `HOSTS` addresses are always allowed. An entry with a port (`mac.local:8765`) stops the service at startup, because it could never match.
 - `TRUST_PROXY`: defaults to false; enable only when direct access is restricted to a trusted proxy that overwrites the forwarded address or appends its directly observed client address.
 
 ## Upgrading from iphone-sensor-bridge-poc

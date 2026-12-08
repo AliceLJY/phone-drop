@@ -38,9 +38,14 @@ function loadConfig(env = process.env) {
     .filter(Boolean))];
   const tokenFile = typeof env.BRIDGE_TOKEN_FILE === "string" ? env.BRIDGE_TOKEN_FILE.trim() : "";
   const inlineToken = typeof env.BRIDGE_TOKEN === "string" ? env.BRIDGE_TOKEN.trim() : "";
+  const allowedHosts = [...new Set((env.ALLOWED_HOSTS || "")
+    .split(",")
+    .map((host) => normalizeHostname(host))
+    .filter(Boolean))];
 
   return {
     hosts,
+    allowedHosts,
     port: Number(env.PORT || 8765),
     token: inlineToken || (tokenFile ? readTokenFile(tokenFile) : ""),
     tokenFile,
@@ -50,6 +55,14 @@ function loadConfig(env = process.env) {
     rateWindowMs: RATE_WINDOW_MS,
     rateMax: RATE_MAX,
   };
+}
+
+function normalizeHostname(host) {
+  return String(host || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
 }
 
 function isLoopbackHost(host) {
@@ -85,6 +98,20 @@ function validateConfig(config) {
   }
   if (config.token && !/^[A-Za-z0-9._~+\/-]+=*$/.test(config.token)) {
     throw new Error("BRIDGE_TOKEN must use Bearer-safe characters");
+  }
+  const allowedHosts = config.allowedHosts || [];
+  if (!Array.isArray(allowedHosts)) {
+    throw new Error("ALLOWED_HOSTS must be a comma-separated list of host names or IP addresses, without ports");
+  }
+  // "mac.local:8765" would otherwise load fine and never match, because the
+  // Host check compares host names with the port already stripped. A colon
+  // followed by digits is only legal as part of a bare IPv6 address.
+  const withPort = allowedHosts.find((host) => /:\d+$/.test(host) && net.isIP(host) !== 6);
+  if (withPort) {
+    throw new Error(`ALLOWED_HOSTS entry "${withPort}" has a port; list host names only (e.g. mac.local), the port is ignored when matching`);
+  }
+  if (allowedHosts.some((host) => !/^[a-z0-9.:-]+$/.test(host) || (host.includes(":") && net.isIP(host) !== 6))) {
+    throw new Error("ALLOWED_HOSTS must be a comma-separated list of host names or IP addresses, without ports");
   }
   if (config.hosts.some((host) => !isLoopbackHost(host)) && config.token.length < 32) {
     throw new Error("A BRIDGE_TOKEN of at least 32 characters is required for every non-loopback listen address");
@@ -127,10 +154,82 @@ function notFound(res) {
   json(res, 404, { error: "not_found" });
 }
 
+// Rejections close the connection: the client may still be sending a large
+// request body (requestTimeout is 0 for slow uploads), and nothing will read
+// it, so keeping the socket would only hold a file descriptor open.
 function unauthorized(res) {
   json(res, 401, { error: "unauthorized" }, {
     "www-authenticate": 'Bearer realm="phone-file-drop"',
+    connection: "close",
   });
+}
+
+function forbidden(res, error) {
+  json(res, 403, { error }, { connection: "close" });
+}
+
+const WILDCARD_HOSTS = new Set(["0.0.0.0", "::"]);
+
+// Splits a Host header into its host name, or returns "" when it is not a
+// plain host[:port] or [ipv6][:port] value.
+function hostnameFromHeader(header) {
+  if (typeof header !== "string") return "";
+  const value = header.trim();
+  const bracketed = value.match(/^\[([0-9a-fA-F:.]+)\](?::\d{1,5})?$/);
+  if (bracketed) return normalizeHostname(bracketed[1]);
+  const plain = value.match(/^([A-Za-z0-9.-]+)(?::\d{1,5})?$/);
+  return plain ? normalizeHostname(plain[1]) : "";
+}
+
+function localInterfaceAddresses() {
+  const out = new Set();
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const entry of list || []) out.add(normalizeHostname(entry.address.split("%")[0]));
+  }
+  return out;
+}
+
+// DNS-rebinding guard: a browser page that rebinds its own name to this Mac
+// still sends its own name in Host, so only names this service is actually
+// reached by are served. Loopback spellings and the configured listen
+// addresses are always allowed; a wildcard listener also accepts this
+// machine's own interface addresses; ALLOWED_HOSTS adds names such as a
+// MagicDNS or .local name.
+function isAllowedHost(req, config) {
+  const hostname = hostnameFromHeader(req.headers.host);
+  if (!hostname) return false;
+  if (isLoopbackHost(hostname)) return true;
+  const listen = config.hosts.map(normalizeHostname);
+  if (listen.includes(hostname)) return true;
+  if ((config.allowedHosts || []).includes(hostname)) return true;
+  if (listen.some((host) => WILDCARD_HOSTS.has(host)) && net.isIP(hostname)) {
+    return localInterfaceAddresses().has(hostname);
+  }
+  return false;
+}
+
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+// CSRF guard: a write that carries an Origin must come from this service's
+// own origin (same host and port as the Host header), or from a host name
+// listed in ALLOWED_HOSTS (a reverse proxy that rewrites Host to this
+// service's own address leaves the browser's Origin on the outside name).
+// Requests without an Origin header (curl, scripts) are not browser
+// cross-site requests.
+function isAllowedOrigin(req, config = {}) {
+  if (!WRITE_METHODS.has(req.method)) return true;
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  try {
+    const originUrl = new URL(origin);
+    if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") return false;
+    if (originUrl.origin !== origin.toLowerCase().replace(/\/$/, "")) return false;
+    if ((config.allowedHosts || []).includes(normalizeHostname(originUrl.hostname))) return true;
+    const own = new URL(`${originUrl.protocol}//${req.headers.host}`);
+    return originUrl.host === own.host;
+  } catch {
+    return false;
+  }
 }
 
 function clientKey(req, trustProxy = false) {
@@ -183,9 +282,10 @@ function checkToken(req, expectedToken) {
   const match = header.match(/^Bearer[ \t]+(.+)$/i);
   if (!match) return false;
 
-  const provided = Buffer.from(match[1].trim(), "utf8");
-  const expected = Buffer.from(expectedToken, "utf8");
-  return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+  // Hash both sides to the same length first, so the comparison does the
+  // same work whatever length the caller guessed and never returns early.
+  const digest = (value) => crypto.createHash("sha256").update(value, "utf8").digest();
+  return crypto.timingSafeEqual(digest(match[1].trim()), digest(expectedToken));
 }
 
 function readBody(req, limit) {
@@ -422,6 +522,26 @@ async function apiFetch(url, options) {
   return response;
 }
 
+const ERROR_TEXT = {
+  no_files: "没有文件被保存（可能选了空文件）",
+  server_error: "Mac 上处理出错，没有返回存储结果",
+};
+
+function describeFailed(failed) {
+  return (failed || []).map((item) => item.name + "（" + (item.code === "empty_file" ? "空文件" : item.code) + "）").join(", ");
+}
+
+// What the response says is in the inbox now, from its saved and failed
+// lists. null when the response carries no such lists.
+function describeOutcome(data) {
+  if (!data || !Array.isArray(data.saved) || !Array.isArray(data.failed)) return null;
+  const parts = [data.saved.length
+    ? "已存上 " + data.saved.length + " 个：" + data.saved.map((item) => item.name).join(", ")
+    : "一个都没存上"];
+  if (data.failed.length) parts.push("没存上 " + data.failed.length + " 个：" + describeFailed(data.failed));
+  return parts.join("；");
+}
+
 async function responseData(response) {
   const text = await response.text();
   let data;
@@ -430,7 +550,10 @@ async function responseData(response) {
   } catch {
     data = { error: text || response.statusText };
   }
-  if (!response.ok) throw new Error((data.error || response.statusText) + " (HTTP " + response.status + ")");
+  if (!response.ok) {
+    const outcome = describeOutcome(data);
+    throw new Error((outcome || ERROR_TEXT[data.error] || data.error || response.statusText) + " (HTTP " + response.status + ")");
+  }
   return data;
 }
 
@@ -482,14 +605,14 @@ async function uploadForm(form) {
     method: "POST",
     body: form,
   });
+  // 200 and 207 land here, and both always carry at least one saved item;
+  // every other status was thrown by responseData with its own wording.
   const data = await responseData(res);
-  const names = (data.saved || []).map((item) => item.name);
-  if (!names.length) {
-    log("没有文件被保存（可能选了空文件）", "bad");
-    return data;
-  }
+  const names = data.saved.map((item) => item.name);
+  const failed = describeFailed(data.failed);
   applyPrompt(names);
   log("上传成功: " + names.join(", "), "ok");
+  if (failed) log("部分文件没存上：" + failed, "bad");
   log("下一步：复制下面已更新的收件箱指令（已含本次文件名）。");
   return data;
 }
@@ -552,7 +675,52 @@ if (localStorage.getItem(TOKEN_KEY)) connect();
 </html>`;
 }
 
-async function handlePost(req, res, pathname, config) {
+function errorCode(err) {
+  return err && typeof err.code === "string" && /^E[A-Z0-9]+$/.test(err.code) ? err.code : "unknown";
+}
+
+function removeQuietly(filePath) {
+  try {
+    fs.unlinkSync(filePath);
+  } catch {
+    // Already gone or never created.
+  }
+}
+
+// Writes one item (data file + .meta record). Returns null on success or the
+// error code on failure. On failure only this item's own pieces are removed,
+// so no half-written file stays behind; items saved earlier are untouched.
+// "wx" never overwrites, so a cleanup can only remove what this call wrote.
+function storeItem(dataPath, metaPath, data, meta) {
+  let stage = "data";
+  try {
+    fs.writeFileSync(dataPath, data, { flag: "wx" });
+    stage = "meta";
+    fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), { flag: "wx" });
+    return null;
+  } catch (err) {
+    if (stage === "meta" || err.code !== "EEXIST") removeQuietly(dataPath);
+    if (stage === "meta" && err.code !== "EEXIST") removeQuietly(metaPath);
+    return errorCode(err);
+  }
+}
+
+// One response shape for every write endpoint. saved lists what is in the
+// inbox now; failed lists what is not, with the reason. All saved: 200.
+// Some saved: 207 partial_failure. None saved: 500 server_error.
+function storeResult(res, saved, failed) {
+  if (failed.length === 0) return json(res, 200, { ok: true, saved, failed });
+  if (saved.length > 0) return json(res, 207, { ok: false, error: "partial_failure", saved, failed });
+  return json(res, 500, { ok: false, error: "server_error", saved, failed });
+}
+
+// Logs a failed write by stored file name and error code only; the inbox
+// path stays out of the log.
+function logWriteFailure(logger, name, code) {
+  logger.log(`${new Date().toISOString()} write failed: ${name} ${code}`);
+}
+
+async function handlePost(req, res, pathname, config, logger = console) {
   const metaDir = path.join(config.inbox, ".meta");
   try {
     if (pathname === "/api/upload") {
@@ -571,18 +739,22 @@ async function handlePost(req, res, pathname, config) {
       const parsed = parseMultipart(req, body);
       const kind = safeName(parsed.fields.kind || "upload");
 
-      // 任意文件类型都收（File Drop 不该只接受图片/音视频）；空 part 直接忽略。
-      // 先过滤再统一写入，避免"前 N 个已落盘、第 N+1 个出错却报失败"的失真反馈。
-      const files = parsed.files.filter((file) => file.data.length);
+      // 任意文件类型都收（File Drop 不该只接受图片/音视频）。
+      // 逐个写入；某个文件写失败时只清掉它自己写了一半的部分，已存好的不删，
+      // 响应如实列出哪些存了、哪些没存上及原因。空文件不存，也不再悄悄丢掉：
+      // 和正常文件混传时列进 failed（empty_file）；全是空文件仍回 400 no_files。
+      if (!parsed.files.some((file) => file.data.length)) return json(res, 400, { error: "no_files" });
       const saved = [];
+      const failed = [];
 
-      for (const file of files) {
+      for (const file of parsed.files) {
+        if (!file.data.length) {
+          failed.push({ name: file.filename, error: "empty_file", code: "empty_file" });
+          continue;
+        }
         const id = `${nowStamp()}_${kind}_${crypto.randomBytes(4).toString("hex")}`;
         const name = `${id}_${file.filename}`;
-        const out = path.join(config.inbox, name);
-        const meta = path.join(metaDir, `${name}.json`);
-        fs.writeFileSync(out, file.data);
-        fs.writeFileSync(meta, JSON.stringify({
+        const code = storeItem(path.join(config.inbox, name), path.join(metaDir, `${name}.json`), file.data, {
           id,
           kind,
           originalName: file.originalName,
@@ -592,11 +764,15 @@ async function handlePost(req, res, pathname, config) {
           receivedAt: new Date().toISOString(),
           remote: clientKey(req, config.trustProxy),
           userAgent: req.headers["user-agent"] || "",
-        }, null, 2));
-        saved.push({ name, mime: file.mime, size: file.data.length });
+        });
+        if (code) {
+          logWriteFailure(logger, name, code);
+          failed.push({ name: file.filename, error: "write_failed", code });
+        }
+        else saved.push({ name, mime: file.mime, size: file.data.length });
       }
 
-      return json(res, 200, { ok: true, saved });
+      return storeResult(res, saved, failed);
     }
 
     if (pathname === "/api/text") {
@@ -615,7 +791,15 @@ async function handlePost(req, res, pathname, config) {
       let text = "";
       const ct = (req.headers["content-type"] || "").toLowerCase();
       if (ct.includes("application/json")) {
-        try { text = String(JSON.parse(body.toString("utf8")).text || ""); } catch { text = ""; }
+        let parsed;
+        try { parsed = JSON.parse(body.toString("utf8")); } catch { parsed = undefined; }
+        const value = parsed !== null && typeof parsed === "object" ? parsed.text : undefined;
+        // Objects, arrays, numbers and booleans used to be stringified and
+        // stored ("[object Object]"); only a string is text.
+        if (value !== undefined && value !== null && typeof value !== "string") {
+          return json(res, 400, { error: "text_must_be_string" });
+        }
+        text = value || "";
       } else if (ct.includes("application/x-www-form-urlencoded")) {
         text = new URLSearchParams(body.toString("utf8")).get("text") || "";
       } else {
@@ -627,8 +811,7 @@ async function handlePost(req, res, pathname, config) {
       const id = `${nowStamp()}_text_${crypto.randomBytes(4).toString("hex")}`;
       const name = `${id}.txt`;
       const size = Buffer.byteLength(text, "utf8");
-      fs.writeFileSync(path.join(config.inbox, name), text, "utf8");
-      fs.writeFileSync(path.join(metaDir, `${name}.json`), JSON.stringify({
+      const code = storeItem(path.join(config.inbox, name), path.join(metaDir, `${name}.json`), Buffer.from(text, "utf8"), {
         id,
         kind: "text",
         name,
@@ -637,9 +820,12 @@ async function handlePost(req, res, pathname, config) {
         receivedAt: new Date().toISOString(),
         remote: clientKey(req, config.trustProxy),
         userAgent: req.headers["user-agent"] || "",
-      }, null, 2));
-
-      return json(res, 200, { ok: true, saved: [{ name, mime: "text/plain", size }] });
+      });
+      if (code) {
+        logWriteFailure(logger, name, code);
+        return storeResult(res, [], [{ name: "text", error: "write_failed", code }]);
+      }
+      return storeResult(res, [{ name, mime: "text/plain", size }], []);
     }
 
     notFound(res);
@@ -665,8 +851,26 @@ function createBridge(config, logger = console) {
 
   const handler = async (req, res) => {
     try {
-      const url = new URL(req.url, "http://localhost");
+      let url;
+      try {
+        url = new URL(req.url, "http://localhost");
+      } catch {
+        // A request-target WHATWG URL cannot parse ("//", "http://[::1") is a
+        // client error. Log one line without the target (it may carry a
+        // ?token=) and without a stack trace.
+        logger.log(`${new Date().toISOString()} ${req.method} unparseable request target ${clientKey(req, config.trustProxy)}`);
+        return json(res, 400, { error: "bad_request" }, { connection: "close" });
+      }
       logger.log(`${new Date().toISOString()} ${req.method} ${url.pathname} ${clientKey(req, config.trustProxy)}`);
+
+      if (!isAllowedHost(req, config)) {
+        // hostnameFromHeader only returns [a-z0-9.:-], so a hostile Host
+        // header cannot inject anything into this line.
+        const refused = hostnameFromHeader(req.headers.host) || "(missing or malformed Host)";
+        logger.log(`${new Date().toISOString()} refused host ${refused}: to allow it, add it to ALLOWED_HOSTS`);
+        return forbidden(res, "host_not_allowed");
+      }
+      if (!isAllowedOrigin(req, config)) return forbidden(res, "origin_not_allowed");
 
       if (req.method === "GET" && url.pathname === "/") return html(res, page(config.maxBody));
       if (req.method === "GET" && url.pathname === "/api/health") {
@@ -674,14 +878,14 @@ function createBridge(config, logger = console) {
       }
 
       if (url.pathname.startsWith("/api/")) {
-        if (!limiter.check(req)) return json(res, 429, { error: "rate_limited" });
+        if (!limiter.check(req)) return json(res, 429, { error: "rate_limited" }, { connection: "close" });
         if (!checkToken(req, config.token)) return unauthorized(res);
       }
 
       if (req.method === "GET" && url.pathname === "/api/items") {
         return json(res, 200, { ok: true, inbox: config.inbox, items: latestItems(config.inbox) });
       }
-      if (req.method === "POST") return handlePost(req, res, url.pathname, config);
+      if (req.method === "POST") return handlePost(req, res, url.pathname, config, logger);
       notFound(res);
     } catch (err) {
       // 任何 GET 处理异常都不该掀翻常驻进程（KeepAlive 会重启，但崩溃-重启循环本身是隐患）
@@ -767,6 +971,8 @@ module.exports = {
   closeServer,
   createBridge,
   createRateLimiter,
+  isAllowedHost,
+  isAllowedOrigin,
   isLoopbackHost,
   loadConfig,
   parseMultipart,

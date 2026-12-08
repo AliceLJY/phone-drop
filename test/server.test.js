@@ -27,9 +27,40 @@ const {
 const TEST_TOKEN = "test-only-bridge-token-0123456789";
 const quietLogger = { log() {}, error() {} };
 
-function uniqueInbox(label) {
-  return path.join(os.tmpdir(), `phone-drop-${label}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+// Every network wait in this file has a deadline, and every server is torn
+// down with its connections, so a broken server (for example one whose body
+// limit was removed) fails the affected test instead of leaving a socket or
+// listener open that keeps the test process from ever exiting.
+const REQUEST_TIMEOUT_MS = 5_000;
+const NETWORK_TEST = { timeout: 15_000 };
+
+function withDeadline(promise, ms, label) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not finish within ${ms} ms`)), ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }
+
+function shutDown(server) {
+  if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+  return withDeadline(new Promise((resolve) => server.close(() => resolve())), REQUEST_TIMEOUT_MS, "server.close")
+    .catch(() => {});
+}
+
+// Every inbox path handed out here is removed once this file's tests are done,
+// so a run leaves nothing behind in the system temp directory.
+const createdInboxes = new Set();
+
+function uniqueInbox(label) {
+  const inbox = path.join(os.tmpdir(), `phone-drop-${label}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  createdInboxes.add(inbox);
+  return inbox;
+}
+
+test.after(() => {
+  for (const inbox of createdInboxes) fs.rmSync(inbox, { recursive: true, force: true });
+});
 
 function testConfig(overrides = {}) {
   return {
@@ -57,7 +88,7 @@ async function withServer(config, fn) {
   try {
     return await fn(server);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await shutDown(server);
   }
 }
 
@@ -70,6 +101,7 @@ function request(server, { method = "GET", pathname = "/", headers = {}, body } 
       method,
       path: pathname,
       headers,
+      agent: false,
     }, (res) => {
       const chunks = [];
       res.on("data", (chunk) => chunks.push(chunk));
@@ -80,6 +112,9 @@ function request(server, { method = "GET", pathname = "/", headers = {}, body } 
       }));
     });
     req.on("error", reject);
+    req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+      req.destroy(new Error(`${method} ${pathname} got no response within ${REQUEST_TIMEOUT_MS} ms`));
+    });
     if (body !== undefined) req.write(body);
     req.end();
   });
@@ -169,7 +204,7 @@ test("private token files require a real user-owned mode-600 file", () => {
   }
 });
 
-test("unauthenticated page is a credential shell and protected APIs require Bearer auth", async () => {
+test("unauthenticated page is a credential shell and protected APIs require Bearer auth", NETWORK_TEST, async () => {
   const config = testConfig();
   await withServer(config, async (server) => {
     const root = await request(server);
@@ -243,7 +278,7 @@ test("readBody rejects without destroying the response socket when the streaming
   const bodyPromise = readBody(req, 4);
   req.emit("data", Buffer.alloc(5));
 
-  await assert.rejects(bodyPromise, (err) => {
+  await assert.rejects(withDeadline(bodyPromise, 1_000, "readBody"), (err) => {
     assert.equal(err.statusCode, 413);
     return true;
   });
@@ -274,6 +309,7 @@ test("chunked uploads receive a reachable 413 before the request body ends", { t
         }));
       });
       req.on("error", reject);
+      req.setTimeout(2_000, () => req.destroy(new Error("no 413 before the request body ended")));
       req.flushHeaders();
       req.write(Buffer.alloc(5));
       // Deliberately do not call req.end(): the server must answer as soon as
@@ -336,7 +372,7 @@ test("multipart metadata preserves a bounded Unicode original name", () => {
   assert.equal(parsed.files[0].filename, "_.jpg");
 });
 
-test("multi-host startup closes listeners when any bind fails", async () => {
+test("multi-host startup closes listeners when any bind fails", NETWORK_TEST, async () => {
   const portFinder = http.createServer();
   await new Promise((resolve, reject) => {
     portFinder.once("error", reject);
@@ -352,18 +388,34 @@ test("multi-host startup closes listeners when any bind fails", async () => {
   });
   const messages = [];
 
-  await assert.rejects(
-    startServers(config, { log() {}, error(message) { messages.push(message); } }),
-    (err) => err && err.code === "EADDRINUSE",
-  );
+  // Catch every listener startServers creates, so a broken rollback fails
+  // this test without leaving a listener that keeps the process alive.
+  const created = [];
+  const originalCreateServer = http.createServer;
+  http.createServer = (...args) => {
+    const server = originalCreateServer(...args);
+    created.push(server);
+    return server;
+  };
+  try {
+    await assert.rejects(
+      withDeadline(startServers(config, { log() {}, error(message) { messages.push(message); } }), REQUEST_TIMEOUT_MS, "startServers"),
+      (err) => err && err.code === "EADDRINUSE",
+    );
+  } finally {
+    http.createServer = originalCreateServer;
+  }
   assert.equal(messages.some((message) => message.includes("closing every listener")), true);
+  const leaked = created.filter((server) => server.listening);
+  await Promise.all(leaked.map(shutDown));
+  assert.equal(leaked.length, 0, "rollback must close every listener");
 
   const probe = http.createServer();
   await new Promise((resolve, reject) => {
     probe.once("error", reject);
     probe.listen(port, "127.0.0.1", resolve);
   });
-  await new Promise((resolve) => probe.close(resolve));
+  await shutDown(probe);
 });
 
 test("startup rollback does not wait for active requests on an earlier listener", { timeout: 3_000 }, async () => {
@@ -385,11 +437,14 @@ test("startup rollback does not wait for active requests on an earlier listener"
   client.on("error", () => {});
   client.flushHeaders();
   client.write("request remains active");
-  await seen;
-
-  await closeServer(server);
-  assert.equal(server.listening, false);
-  client.destroy();
+  try {
+    await withDeadline(seen, REQUEST_TIMEOUT_MS, "request");
+    await withDeadline(closeServer(server), 2_000, "closeServer");
+    assert.equal(server.listening, false);
+  } finally {
+    client.destroy();
+    await shutDown(server);
+  }
 });
 
 test("X-Forwarded-For is ignored unless TRUST_PROXY is explicit", () => {
